@@ -1,12 +1,41 @@
-// Входная структура
+// Освещение сцены точечными источниками (Blinn-Phong, diffuse only)
+
+cbuffer LightBuffer : register(b2)
+{
+    int4   numLights;
+    float4 lightPos[10];
+    float4 lightColor[10];
+    float4 ambientColor;
+};
+
 struct PSIn
 {
     float4 position : SV_Position;
-    float4 color : COLOR;
+    float4 worldPos : TEXCOORD0;
+    float3 normal   : TEXCOORD1;
+    float4 color    : COLOR;
 };
 
-// Выход - цвет пикселя
+float3 AccumulateLights(float3 baseColor, float3 N, float3 fragPos)
+{
+    float3 total = ambientColor.rgb * baseColor;
+
+    for (int idx = 0; idx < numLights.x; idx++)
+    {
+        float3 dir = lightPos[idx].xyz - fragPos;
+        float d = length(dir);
+        dir /= d;
+
+        float falloff = clamp(1.0 / (d * d), 0, 1);
+        float lambert = max(dot(N, dir), 0);
+
+        total += baseColor * lambert * falloff * lightColor[idx].rgb * lightColor[idx].a;
+    }
+    return total;
+}
+
 float4 main(PSIn input) : SV_Target0
 {
-    return input.color;
+    float3 N = normalize(input.normal);
+    return float4(AccumulateLights(input.color.rgb, N, input.worldPos.xyz), 1.0f);
 }

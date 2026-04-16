@@ -1,16 +1,31 @@
+#include <windowsx.h>
+#include <DirectXMath.h>
+
 #include "AppFramework.h"
 #include "Render.h"
 #include <string>
+
+// ImGui
+#include "imgui/imgui.h"
+#include "imgui/imgui_impl_win32.h"
+extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 
 constexpr int MAX_STR_LEN = 100;
 
-WCHAR g_title[MAX_STR_LEN] = L"Lab1 DirectX11";
-WCHAR g_wndClass[MAX_STR_LEN] = L"Lab1WindowClass";
+WCHAR g_title[MAX_STR_LEN] = L"Lab2 DirectX11 — HDR / Tone Mapping";
+WCHAR g_wndClass[MAX_STR_LEN] = L"Lab2WindowClass";
 
 Render* g_renderer = nullptr;
+
+static bool  g_mousePressed = false;
+static int   g_prevMouseX = 0;
+static int   g_prevMouseY = 0;
+static UINT  g_wndWidth = 800;
+static UINT  g_wndHeight = 600;
+static const float g_orbitSpeed = DirectX::XM_2PI;
 
 // Прототипы
 ATOM RegisterWindowClass(HINSTANCE hInst);
@@ -110,10 +125,57 @@ BOOL InitializeWindow(HINSTANCE hInst, int showCmd)
 
 LRESULT CALLBACK WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    // Передаём сообщения ImGui для обработки мыши/клавиатуры над UI
+    if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam))
+        return true;
+
     switch (msg)
     {
     case WM_SIZE:
+        g_wndWidth = LOWORD(lParam);
+        g_wndHeight = HIWORD(lParam);
         HandleResizeEvent(hWnd);
+        break;
+
+    // Навигация камеры мышкой (зажатая ПКМ + движение = вращение вокруг центра)
+    case WM_RBUTTONDOWN:
+        g_mousePressed = true;
+        g_prevMouseX = GET_X_LPARAM(lParam);
+        g_prevMouseY = GET_Y_LPARAM(lParam);
+        SetCapture(hWnd);
+        break;
+
+    case WM_RBUTTONUP:
+        g_mousePressed = false;
+        ReleaseCapture();
+        break;
+
+    case WM_MOUSEMOVE:
+        if (g_mousePressed && g_renderer)
+        {
+            int x = GET_X_LPARAM(lParam);
+            int y = GET_Y_LPARAM(lParam);
+
+            // Нормируем перемещение на размер окна
+            float dx = static_cast<float>(x - g_prevMouseX)
+                / (g_wndWidth > 0 ? static_cast<float>(g_wndWidth) : 1.0f) * g_orbitSpeed;
+            float dy = static_cast<float>(y - g_prevMouseY)
+                / (g_wndHeight > 0 ? static_cast<float>(g_wndHeight) : 1.0f) * g_orbitSpeed;
+
+            g_renderer->OrbitAroundTarget(dx, dy);
+
+            g_prevMouseX = x;
+            g_prevMouseY = y;
+        }
+        break;
+
+    case WM_MOUSEWHEEL:
+        if (g_renderer)
+        {
+            short wheelDelta = GET_WHEEL_DELTA_WPARAM(wParam);
+            float zoomStep = wheelDelta / 120.0f * 0.5f;
+            g_renderer->ZoomCamera(zoomStep);
+        }
         break;
 
     case WM_KEYDOWN:
@@ -121,6 +183,7 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             switch (wParam)
             {
+            // WASD — вращение камеры (yaw/pitch)
             case 'W':
                 g_renderer->RotateCamera(0.0f, 0.02f);
                 break;
@@ -133,6 +196,8 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             case 'D':
                 g_renderer->RotateCamera(0.02f, 0.0f);
                 break;
+
+            // Стрелочки — двигать точку, на которую камера смотрит
             case VK_UP:
                 g_renderer->MoveCamera(0.0f, 0.1f, 0.0f);
                 break;
@@ -145,6 +210,8 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             case VK_RIGHT:
                 g_renderer->MoveCamera(0.1f, 0.0f, 0.0f);
                 break;
+
+            // +/- — приближение/отдаление
             case VK_ADD:
             case 0xBB:
                 g_renderer->MoveCamera(0.0f, 0.0f, 0.1f);
@@ -152,6 +219,22 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             case VK_SUBTRACT:
             case 0xBD:
                 g_renderer->MoveCamera(0.0f, 0.0f, -0.1f);
+                break;
+
+            // 1, 2, 3 — переключение яркости отдельных источников (1 → 10 → 100 → 1)
+            case '1':
+                g_renderer->CycleLightBrightness(0);
+                break;
+            case '2':
+                g_renderer->CycleLightBrightness(1);
+                break;
+            case '3':
+                g_renderer->CycleLightBrightness(2);
+                break;
+
+            // Пробел — вкл/выкл автовращение куба
+            case VK_SPACE:
+                g_renderer->ToggleAutoRotate();
                 break;
             }
         }
