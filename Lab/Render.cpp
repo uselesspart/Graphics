@@ -181,8 +181,8 @@ Render::Render()
     , m_sphereIndexCount(0)
     , m_matAlbedo(0.95f, 0.45f, 0.25f)
     , m_displayMode(0)
-    , m_adaptedLuminance(0.0f)
-    , m_currentExposure(1.0f)
+    , m_adaptedLuminance(0.3f)
+    , m_currentExposure(0.5f)
     , m_adaptationSpeed(0.35f)
     , m_prevFrameTime(std::chrono::steady_clock::now())
     , m_hWnd(nullptr)
@@ -336,6 +336,7 @@ void Render::Shutdown()
     m_cbMaterial.Reset();
     m_rsDefault.Reset();
     m_rsFrontCull.Reset();
+    m_rsNoCull.Reset();
 
     if (m_deviceCtx)
         m_deviceCtx->ClearState();
@@ -652,6 +653,10 @@ HRESULT Render::CreateRasterizerStates()
 
     rsDesc.CullMode = D3D11_CULL_FRONT;
     hr = m_d3dDevice->CreateRasterizerState(&rsDesc, &m_rsFrontCull);
+    if (FAILED(hr)) return hr;
+
+    rsDesc.CullMode = D3D11_CULL_NONE;
+    hr = m_d3dDevice->CreateRasterizerState(&rsDesc, &m_rsNoCull);
     return hr;
 }
 
@@ -763,6 +768,17 @@ HRESULT Render::InitPostProcessShaders()
     cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     hr = m_d3dDevice->CreateBuffer(&cbDesc, nullptr, &m_cbTonemap);
     if (FAILED(hr)) return hr;
+
+    // Начальное содержимое CB, чтобы первые кадры не выглядели "выгоревшими"
+    D3D11_MAPPED_SUBRESOURCE init;
+    if (SUCCEEDED(m_deviceCtx->Map(m_cbTonemap.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &init)))
+    {
+        CBTonemap* cb = static_cast<CBTonemap*>(init.pData);
+        cb->exposure = m_currentExposure;
+        cb->displayMode = m_displayMode;
+        cb->pad[0] = cb->pad[1] = 0.0f;
+        m_deviceCtx->Unmap(m_cbTonemap.Get(), 0);
+    }
 
     // CB для параметров материала
     cbDesc.ByteWidth = sizeof(CBMaterialData);
@@ -1180,7 +1196,7 @@ void Render::UpdateMatrices()
         lightData.lightPositions[i] = m_lights[i].position;
         lightData.lightColors[i]    = m_lights[i].color;
     }
-    lightData.ambient = XMFLOAT4(0.4f, 0.4f, 0.4f, 1.0f);
+    lightData.ambient = XMFLOAT4(0.08f, 0.08f, 0.08f, 1.0f);
 
     if (SUCCEEDED(m_deviceCtx->Map(m_cbLights.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
     {
@@ -1200,6 +1216,9 @@ void Render::ComputeAverageLuminance()
     ComPtr<ID3D11RenderTargetView> prevRTV;
     ComPtr<ID3D11DepthStencilView> prevDSV;
     m_deviceCtx->OMGetRenderTargets(1, &prevRTV, &prevDSV);
+
+    // Полноэкранному квадру нужен растеризатор без отсечения граней
+    m_deviceCtx->RSSetState(m_rsNoCull.Get());
 
     D3D11_VIEWPORT vp = {};
     vp.MinDepth = 0;
@@ -1315,12 +1334,7 @@ void Render::ApplyToneMapping()
     m_deviceCtx->PSSetSamplers(0, 1, m_linearSampler.GetAddressOf());
     m_deviceCtx->PSSetConstantBuffers(0, 1, m_cbTonemap.GetAddressOf());
 
-    D3D11_RASTERIZER_DESC rsDesc = {};
-    rsDesc.FillMode = D3D11_FILL_SOLID;
-    rsDesc.CullMode = D3D11_CULL_NONE;
-    ComPtr<ID3D11RasterizerState> rsNoCull;
-    m_d3dDevice->CreateRasterizerState(&rsDesc, &rsNoCull);
-    m_deviceCtx->RSSetState(rsNoCull.Get());
+    m_deviceCtx->RSSetState(m_rsNoCull.Get());
 
     UINT stride = sizeof(QuadVertex);
     UINT offset = 0;

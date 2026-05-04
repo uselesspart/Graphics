@@ -142,6 +142,7 @@ private:
     // Растеризаторы
     ComPtr<ID3D11RasterizerState> m_rsDefault;
     ComPtr<ID3D11RasterizerState> m_rsFrontCull; // для sky sphere
+    ComPtr<ID3D11RasterizerState> m_rsNoCull;    // для полноэкранных пост-обработок
 
     // Камера (first-person)
     XMFLOAT3 m_camPosition;
