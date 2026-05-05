@@ -1,4 +1,5 @@
-// Освещение сцены точечными источниками (Blinn-Phong, diffuse only)
+// PBR освещение (Cook-Torrance) с точечными источниками
+// Режимы отображения: 0 = PBR, 1 = NDF, 2 = Geometry, 3 = Fresnel
 
 cbuffer LightBuffer : register(b2)
 {
@@ -8,6 +9,51 @@ cbuffer LightBuffer : register(b2)
     float4 ambientColor;
 };
 
+cbuffer MaterialParams : register(b3)
+{
+    float4 albedo;        // rgb: базовый цвет поверхности
+    float  metalness;
+    float  roughness;
+    int    displayMode;   // 0=PBR, 1=D, 2=G, 3=F
+    float  pad0;
+    float4 cameraPos;
+};
+
+TextureCube envMap : register(t0);
+SamplerState linearSampler : register(s0);
+
+static const float PI = 3.14159265f;
+
+// Нормальное распределение микрограней (GGX / Trowbridge-Reitz)
+float NormalDistrGGX(float NdotH, float rough)
+{
+    float a  = rough * rough;
+    float a2 = a * a;
+    float d  = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+    return a2 / max(PI * d * d, 1e-7f);
+}
+
+// Геометрическая функция (Smith с Schlick-GGX)
+float GeometrySchlickGGX(float NdotX, float rough)
+{
+    float r = rough + 1.0f;
+    float k = (r * r) / 8.0f;
+    return NdotX / max(NdotX * (1.0f - k) + k, 1e-7f);
+}
+
+float GeometrySmith(float NdotV, float NdotL, float rough)
+{
+    return GeometrySchlickGGX(NdotV, rough) * GeometrySchlickGGX(NdotL, rough);
+}
+
+// Френель (Schlick)
+float3 FresnelSchlick(float cosTheta, float3 F0)
+{
+    float t = clamp(1.0f - cosTheta, 0.0f, 1.0f);
+    float t5 = t * t * t * t * t;
+    return F0 + (1.0f - F0) * t5;
+}
+
 struct PSIn
 {
     float4 position : SV_Position;
@@ -16,26 +62,77 @@ struct PSIn
     float4 color    : COLOR;
 };
 
-float3 AccumulateLights(float3 baseColor, float3 N, float3 fragPos)
-{
-    float3 total = ambientColor.rgb * baseColor;
-
-    for (int idx = 0; idx < numLights.x; idx++)
-    {
-        float3 dir = lightPos[idx].xyz - fragPos;
-        float d = length(dir);
-        dir /= d;
-
-        float falloff = clamp(1.0 / (d * d), 0, 1);
-        float lambert = max(dot(N, dir), 0);
-
-        total += baseColor * lambert * falloff * lightColor[idx].rgb * lightColor[idx].a;
-    }
-    return total;
-}
-
 float4 main(PSIn input) : SV_Target0
 {
     float3 N = normalize(input.normal);
-    return float4(AccumulateLights(input.color.rgb, N, input.worldPos.xyz), 1.0f);
+    float3 V = normalize(cameraPos.xyz - input.worldPos.xyz);
+    float  NdotV = clamp(dot(N, V), 0.0f, 1.0f);
+
+    // Безопасные диапазоны параметров материала
+    float rough = clamp(roughness, 0.04f, 1.0f);
+    float metal = clamp(metalness, 0.0f, 1.0f);
+
+    // Базовая отражательная способность (dielectric vs metal)
+    float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), albedo.rgb, metal);
+
+    float3 Lo = 0.0f;
+
+    // Для визуализации D/G/F возьмём значения от первого источника (с NdotL маской)
+    float  vizD = 0.0f;
+    float  vizG = 0.0f;
+    float3 vizF = 0.0f;
+
+    for (int i = 0; i < numLights.x; i++)
+    {
+        float3 Lvec = lightPos[i].xyz - input.worldPos.xyz;
+        float  dist = length(Lvec);
+        float3 L = Lvec / max(dist, 1e-4f);
+        float3 H = normalize(V + L);
+
+        float NdotL = clamp(dot(N, L), 0.0f, 1.0f);
+        float NdotH = clamp(dot(N, H), 0.0f, 1.0f);
+        float HdotV = clamp(dot(H, V), 0.0f, 1.0f);
+
+        float  atten   = 1.0f / max(dist * dist, 1e-4f);
+        float3 radiance = lightColor[i].rgb * lightColor[i].a * atten;
+
+        float  D = NormalDistrGGX(NdotH, rough);
+        float  G = GeometrySmith(NdotV, NdotL, rough);
+        float3 F = FresnelSchlick(HdotV, F0);
+
+        float3 spec = (D * G * F) / max(4.0f * NdotV * NdotL, 1e-4f);
+
+        float3 kS = F;
+        float3 kD = (1.0f - kS) * (1.0f - metal);
+        float3 diffuse = kD * albedo.rgb / PI;
+
+        Lo += (diffuse + spec) * radiance * NdotL;
+
+        if (i == 0)
+        {
+            vizD = D * NdotL;
+            vizG = G * NdotL;
+            vizF = F * NdotL;
+        }
+    }
+
+    // Очень упрощённый IBL-вклад от окружения
+    float3 R = reflect(-V, N);
+    float3 envRefl = envMap.SampleLevel(linearSampler, R, rough * 6.0f).rgb;
+    float3 envIrr  = envMap.SampleLevel(linearSampler, N, 6.0f).rgb;
+
+    float3 F_amb = FresnelSchlick(NdotV, F0);
+    float3 kS_amb = F_amb;
+    float3 kD_amb = (1.0f - kS_amb) * (1.0f - metal);
+
+    float3 ambient = (kD_amb * envIrr * albedo.rgb + kS_amb * envRefl) * ambientColor.rgb;
+
+    float3 color = Lo + ambient;
+
+    // Переключение режима визуализации
+    if (displayMode == 1)      color = saturate(vizD).xxx;
+    else if (displayMode == 2) color = vizG.xxx;
+    else if (displayMode == 3) color = vizF;
+
+    return float4(color, 1.0f);
 }

@@ -191,6 +191,14 @@
       <FileType>Document</FileType>
       <DestinationFolder>$(OutDir)</DestinationFolder>
     </CopyFileToFolders>
+    <CopyFileToFolders Include="SkyVS.vs">
+      <FileType>Document</FileType>
+      <DestinationFolder>$(OutDir)</DestinationFolder>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="SkyPS.ps">
+      <FileType>Document</FileType>
+      <DestinationFolder>$(OutDir)</DestinationFolder>
+    </CopyFileToFolders>
   </ItemGroup>
   <ItemGroup>
     <None Include="Lab1.sln" />

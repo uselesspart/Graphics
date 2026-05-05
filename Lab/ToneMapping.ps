@@ -1,11 +1,12 @@
-// Тональная компрессия по кривой Uncharted 2 (Hable) с динамической экспозицией
+// Тональная компрессия по кривой Uncharted 2 (Hable) с режимом прямого копирования
 Texture2D<float4> hdrTexture : register(t0);
 SamplerState linearSampler : register(s0);
 
 cbuffer ToneMappingParams : register(b0)
 {
     float exposure;
-    float3 pad;
+    int   displayMode;   // 0 = tonemap, иначе — прямой вывод (для визуализации D/G/F)
+    float2 pad;
 }
 
 // Коэффициенты кривой
@@ -26,6 +27,13 @@ float3 HableCurve(float3 v)
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
     float3 hdr = hdrTexture.Sample(linearSampler, uv).rgb;
+
+    // Визуализация D/G/F — без tonemapping, только клэмп в [0,1]
+    if (displayMode != 0)
+    {
+        return float4(clamp(hdr, 0.0f, 1.0f), 1.0f);
+    }
+
     float3 scaled = hdr * exposure;
 
     float3 mapped = HableCurve(scaled);

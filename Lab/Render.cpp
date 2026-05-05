@@ -4,6 +4,7 @@
 #include <string>
 #include <cmath>
 #include <algorithm>
+#include <vector>
 
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -18,28 +19,36 @@ struct SceneVertex
     float color[4];
 };
 
-// Содержимое CB для мировой матрицы
 struct CBWorld
 {
     XMMATRIX worldMatrix;
 };
 
-// Содержимое CB для матрицы камеры
 struct CBViewProjection
 {
     XMMATRIX vpMatrix;
 };
 
-// Данные об источниках света (соответствует layout в PixelShader.ps, register b2)
+// Источники света (совпадает с layout в PixelShader.ps, register b2)
 struct CBLightData
 {
-    XMINT4   lightCount;        // x = количество активных
+    XMINT4   lightCount;
     XMFLOAT4 lightPositions[10];
-    XMFLOAT4 lightColors[10];   // rgb + яркость в w
+    XMFLOAT4 lightColors[10];
     XMFLOAT4 ambient;
 };
 
-// Утилита: присваивает D3D-объекту отладочное имя (видно в RenderDoc)
+// Параметры материала (register b3 в PixelShader.ps)
+struct CBMaterialData
+{
+    XMFLOAT4 albedo;
+    float    metalness;
+    float    roughness;
+    int      displayMode;
+    float    pad0;
+    XMFLOAT4 cameraPos;
+};
+
 template<typename T>
 inline void SetObjectLabel(ComPtr<T>& obj, const char* label)
 {
@@ -47,14 +56,133 @@ inline void SetObjectLabel(ComPtr<T>& obj, const char* label)
         obj->SetPrivateData(WKPDID_D3DDebugObjectName, static_cast<UINT>(strlen(label)), label);
 }
 
+// ===== Генерация геометрии сферы (UV-сфера) =====
+static void BuildUVSphere(int stacks, int slices, float radius,
+                          std::vector<SceneVertex>& outVerts,
+                          std::vector<WORD>& outIdx)
+{
+    outVerts.clear();
+    outIdx.clear();
+
+    for (int s = 0; s <= stacks; s++)
+    {
+        float phi = XM_PI * static_cast<float>(s) / static_cast<float>(stacks);
+        float cp = cosf(phi);
+        float sp = sinf(phi);
+
+        for (int t = 0; t <= slices; t++)
+        {
+            float theta = XM_2PI * static_cast<float>(t) / static_cast<float>(slices);
+            float ct = cosf(theta);
+            float st = sinf(theta);
+
+            float nx = sp * ct;
+            float ny = cp;
+            float nz = sp * st;
+
+            SceneVertex v;
+            v.pos[0] = nx * radius;
+            v.pos[1] = ny * radius;
+            v.pos[2] = nz * radius;
+            v.normal[0] = nx;
+            v.normal[1] = ny;
+            v.normal[2] = nz;
+            v.color[0] = 1.0f;
+            v.color[1] = 1.0f;
+            v.color[2] = 1.0f;
+            v.color[3] = 1.0f;
+            outVerts.push_back(v);
+        }
+    }
+
+    const int ringVerts = slices + 1;
+    for (int s = 0; s < stacks; s++)
+    {
+        for (int t = 0; t < slices; t++)
+        {
+            WORD a = static_cast<WORD>( s      * ringVerts + t);
+            WORD b = static_cast<WORD>( s      * ringVerts + t + 1);
+            WORD c = static_cast<WORD>((s + 1) * ringVerts + t);
+            WORD d = static_cast<WORD>((s + 1) * ringVerts + t + 1);
+
+            // CW при виде снаружи
+            outIdx.push_back(a); outIdx.push_back(b); outIdx.push_back(d);
+            outIdx.push_back(a); outIdx.push_back(d); outIdx.push_back(c);
+        }
+    }
+}
+
+// ===== Процедурное окружение =====
+static XMFLOAT3 EvaluateSky(const XMFLOAT3& dir)
+{
+    XMFLOAT3 zenith (0.25f, 0.45f, 0.92f);
+    XMFLOAT3 horizon(0.62f, 0.72f, 0.85f);
+    XMFLOAT3 nadir  (0.08f, 0.07f, 0.06f);
+
+    XMFLOAT3 col;
+    if (dir.y >= 0.0f)
+    {
+        float t = powf(dir.y, 0.5f);
+        col.x = horizon.x * (1 - t) + zenith.x * t;
+        col.y = horizon.y * (1 - t) + zenith.y * t;
+        col.z = horizon.z * (1 - t) + zenith.z * t;
+    }
+    else
+    {
+        float t = powf(-dir.y, 0.6f);
+        col.x = horizon.x * (1 - t) + nadir.x * t;
+        col.y = horizon.y * (1 - t) + nadir.y * t;
+        col.z = horizon.z * (1 - t) + nadir.z * t;
+    }
+
+    // Область вроде солнца
+    XMFLOAT3 sun{ 0.55f, 0.6f, 0.25f };
+    float sl = sqrtf(sun.x * sun.x + sun.y * sun.y + sun.z * sun.z);
+    sun.x /= sl; sun.y /= sl; sun.z /= sl;
+
+    float cs = dir.x * sun.x + dir.y * sun.y + dir.z * sun.z;
+    if (cs < 0) cs = 0;
+    float halo = powf(cs, 128.0f);
+
+    col.x = (std::min)(1.0f, col.x + halo * 1.4f);
+    col.y = (std::min)(1.0f, col.y + halo * 1.35f);
+    col.z = (std::min)(1.0f, col.z + halo * 1.15f);
+
+    return col;
+}
+
+static UINT PackRGBA8(const XMFLOAT3& c)
+{
+    UINT r = static_cast<UINT>((std::min)(1.0f, (std::max)(0.0f, c.x)) * 255.0f);
+    UINT g = static_cast<UINT>((std::min)(1.0f, (std::max)(0.0f, c.y)) * 255.0f);
+    UINT b = static_cast<UINT>((std::min)(1.0f, (std::max)(0.0f, c.z)) * 255.0f);
+    return r | (g << 8) | (b << 16) | (0xFFu << 24);
+}
+
+// Маппинг координат грани cubemap → направление
+static XMFLOAT3 CubeFaceDir(int face, float u, float v)
+{
+    switch (face)
+    {
+        case 0: return XMFLOAT3( 1.0f, -v, -u); // +X
+        case 1: return XMFLOAT3(-1.0f, -v,  u); // -X
+        case 2: return XMFLOAT3( u,  1.0f,  v); // +Y
+        case 3: return XMFLOAT3( u, -1.0f, -v); // -Y
+        case 4: return XMFLOAT3( u, -v,  1.0f); // +Z
+        case 5: return XMFLOAT3(-u, -v, -1.0f); // -Z
+    }
+    return XMFLOAT3(0, 0, 0);
+}
+
 Render::Render()
-    : m_camPosition(0.5f, 0.3f, -5.5f)
+    : m_camPosition(0.0f, 0.0f, -14.0f)
     , m_camYaw(0.0f)
     , m_camPitch(0.0f)
-    , m_cubeAngle(0.0f)
-    , m_autoRotate(true)
-    , m_adaptedLuminance(0.0f)
-    , m_currentExposure(1.0f)
+    , m_sphereIndexCount(0)
+    , m_matAlbedo(0.95f, 0.45f, 0.25f)
+    , m_displayMode(0)
+    , m_adaptedLuminance(0.3f)
+    , m_currentExposure(0.5f)
     , m_adaptationSpeed(0.35f)
     , m_prevFrameTime(std::chrono::steady_clock::now())
     , m_hWnd(nullptr)
@@ -96,14 +224,14 @@ HRESULT Render::Initialize(HWND hWnd)
         return hr;
     }
 
-    // Три точечных источника: красный, зелёный, синий
+    // Три точечных источника света
     m_lights.resize(3);
-    m_lights[0].position = XMFLOAT4( 1.2f, 1.8f,  0.5f, 1.0f);
-    m_lights[0].color    = XMFLOAT4(1.0f, 0.15f, 0.1f, 1.0f);
-    m_lights[1].position = XMFLOAT4(-0.6f, 1.6f,  1.0f, 1.0f);
-    m_lights[1].color    = XMFLOAT4(0.1f, 0.9f, 0.15f, 1.0f);
-    m_lights[2].position = XMFLOAT4(-0.4f, 1.4f, -1.1f, 1.0f);
-    m_lights[2].color    = XMFLOAT4(0.1f, 0.15f, 1.0f, 1.0f);
+    m_lights[0].position = XMFLOAT4( 5.0f,  4.5f, -4.0f, 1.0f);
+    m_lights[0].color    = XMFLOAT4(1.0f, 0.75f, 0.55f, 20.0f);
+    m_lights[1].position = XMFLOAT4(-5.0f,  4.5f, -4.0f, 1.0f);
+    m_lights[1].color    = XMFLOAT4(0.55f, 0.75f, 1.0f, 20.0f);
+    m_lights[2].position = XMFLOAT4( 0.0f, -5.0f, -4.0f, 1.0f);
+    m_lights[2].color    = XMFLOAT4(0.9f, 0.95f, 0.9f, 20.0f);
 
     hr = CompileAndCreateShaders();
     if (FAILED(hr))
@@ -112,7 +240,7 @@ HRESULT Render::Initialize(HWND hWnd)
         return hr;
     }
 
-    // Инициализация ImGui
+    // ImGui
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGui::StyleColorsDark();
@@ -162,6 +290,20 @@ HRESULT Render::Initialize(HWND hWnd)
         return hr;
     }
 
+    hr = CreateEnvironmentCubemap();
+    if (FAILED(hr))
+    {
+        OutputDebugString(L"[ERROR] Не удалось создать environment cubemap\n");
+        return hr;
+    }
+
+    hr = CreateRasterizerStates();
+    if (FAILED(hr))
+    {
+        OutputDebugString(L"[ERROR] Не удалось создать rasterizer states\n");
+        return hr;
+    }
+
     return S_OK;
 }
 
@@ -180,6 +322,8 @@ void Render::Shutdown()
     m_hdrSRV.Reset();
     m_lumChain.clear();
     m_lumStaging.Reset();
+    m_envCubeTex.Reset();
+    m_envCubeSRV.Reset();
     m_quadVB.Reset();
     m_quadIB.Reset();
     m_quadVS.Reset();
@@ -189,6 +333,10 @@ void Render::Shutdown()
     m_tonemapPS.Reset();
     m_linearSampler.Reset();
     m_cbTonemap.Reset();
+    m_cbMaterial.Reset();
+    m_rsDefault.Reset();
+    m_rsFrontCull.Reset();
+    m_rsNoCull.Reset();
 
     if (m_deviceCtx)
         m_deviceCtx->ClearState();
@@ -198,7 +346,6 @@ void Render::Shutdown()
 
 HRESULT Render::InitDeviceAndSwapChain(HWND hWnd)
 {
-    // Получаем DXGI-фабрику для перечисления адаптеров
     ComPtr<IDXGIFactory> dxgiFactory;
     HRESULT hr = CreateDXGIFactory(__uuidof(IDXGIFactory), &dxgiFactory);
     if (FAILED(hr))
@@ -207,22 +354,18 @@ HRESULT Render::InitDeviceAndSwapChain(HWND hWnd)
         return hr;
     }
 
-    // Ищем первый аппаратный адаптер (пропускаем программный рендерер)
     ComPtr<IDXGIAdapter> selectedAdapter;
     UINT idx = 0;
     while (SUCCEEDED(dxgiFactory->EnumAdapters(idx, &selectedAdapter)))
     {
         DXGI_ADAPTER_DESC adapterInfo;
         selectedAdapter->GetDesc(&adapterInfo);
-
         if (wcscmp(adapterInfo.Description, L"Microsoft Basic Render Driver") != 0)
             break;
-
         selectedAdapter.Reset();
         ++idx;
     }
 
-    // В Debug-конфигурации включаем отладочный слой D3D11
     UINT deviceFlags = 0;
 #if defined(_DEBUG)
     deviceFlags |= D3D11_CREATE_DEVICE_DEBUG;
@@ -243,14 +386,12 @@ HRESULT Render::InitDeviceAndSwapChain(HWND hWnd)
         &obtainedLevel,
         &m_deviceCtx
     );
-
     if (FAILED(hr))
     {
         OutputDebugString(L"[ERROR] D3D11CreateDevice не удался\n");
         return hr;
     }
 
-    // Описание swap chain
     DXGI_SWAP_CHAIN_DESC swapDesc = {};
     swapDesc.BufferCount = 2;
     swapDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
@@ -275,7 +416,6 @@ HRESULT Render::InitDeviceAndSwapChain(HWND hWnd)
         return hr;
     }
 
-    // Запрашиваем интерфейс аннотаций для пометок в RenderDoc
     hr = m_deviceCtx->QueryInterface(__uuidof(ID3DUserDefinedAnnotation), &m_debugAnnotation);
     if (FAILED(hr))
     {
@@ -308,7 +448,6 @@ HRESULT Render::CreateBackBufferRTV()
 
 HRESULT Render::CreateDepthBuffer(UINT width, UINT height)
 {
-    // Текстура глубины
     D3D11_TEXTURE2D_DESC texDesc = {};
     texDesc.Width = width;
     texDesc.Height = height;
@@ -327,7 +466,6 @@ HRESULT Render::CreateDepthBuffer(UINT width, UINT height)
         return hr;
     }
 
-    // Depth Stencil View
     D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
     dsvDesc.Format = texDesc.Format;
     dsvDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
@@ -340,17 +478,13 @@ HRESULT Render::CreateDepthBuffer(UINT width, UINT height)
         return hr;
     }
 
-    // Привязка render target + depth
     m_deviceCtx->OMSetRenderTargets(1, m_backBufferRTV.GetAddressOf(), m_depthDSV.Get());
 
-    // Настройка области вывода
     D3D11_VIEWPORT viewport = {};
     viewport.Width = static_cast<float>(width);
     viewport.Height = static_cast<float>(height);
     viewport.MinDepth = 0.0f;
     viewport.MaxDepth = 1.0f;
-    viewport.TopLeftX = 0;
-    viewport.TopLeftY = 0;
     m_deviceCtx->RSSetViewports(1, &viewport);
 
     return S_OK;
@@ -391,20 +525,18 @@ HRESULT Render::CreateLuminanceChain(UINT width, UINT height)
 
     UINT w = width, h = height;
 
-    // Уровень 0 — полный размер, хранит log(яркость)
-    {
+    auto buildLevel = [&](UINT lw, UINT lh) -> HRESULT {
         LuminanceLevel level;
-        level.width = w;
-        level.height = h;
+        level.width = lw;
+        level.height = lh;
 
         D3D11_TEXTURE2D_DESC desc = {};
-        desc.Width = w;
-        desc.Height = h;
+        desc.Width = lw;
+        desc.Height = lh;
         desc.MipLevels = 1;
         desc.ArraySize = 1;
         desc.Format = DXGI_FORMAT_R32_FLOAT;
         desc.SampleDesc.Count = 1;
-        desc.SampleDesc.Quality = 0;
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 
@@ -416,40 +548,21 @@ HRESULT Render::CreateLuminanceChain(UINT width, UINT height)
         if (FAILED(hr)) return hr;
 
         m_lumChain.push_back(std::move(level));
-    }
+        return S_OK;
+    };
 
-    // Последовательное уменьшение до 1x1
+    HRESULT hr = buildLevel(w, h);
+    if (FAILED(hr)) return hr;
+
     while (w > 1 || h > 1)
     {
         w = (std::max)(1u, w / 2);
         h = (std::max)(1u, h / 2);
-
-        LuminanceLevel level;
-        level.width = w;
-        level.height = h;
-
-        D3D11_TEXTURE2D_DESC desc = {};
-        desc.Width = w;
-        desc.Height = h;
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_R32_FLOAT;
-        desc.SampleDesc.Count = 1;
-        desc.SampleDesc.Quality = 0;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-
-        HRESULT hr = m_d3dDevice->CreateTexture2D(&desc, nullptr, &level.texture);
+        hr = buildLevel(w, h);
         if (FAILED(hr)) return hr;
-        hr = m_d3dDevice->CreateRenderTargetView(level.texture.Get(), nullptr, &level.rtv);
-        if (FAILED(hr)) return hr;
-        hr = m_d3dDevice->CreateShaderResourceView(level.texture.Get(), nullptr, &level.srv);
-        if (FAILED(hr)) return hr;
-
-        m_lumChain.push_back(std::move(level));
     }
 
-    // Staging-текстура для чтения финального 1x1 значения на CPU
+    // Staging 1x1 для чтения результата на CPU
     D3D11_TEXTURE2D_DESC stagingDesc = {};
     stagingDesc.Width = 1;
     stagingDesc.Height = 1;
@@ -457,18 +570,100 @@ HRESULT Render::CreateLuminanceChain(UINT width, UINT height)
     stagingDesc.ArraySize = 1;
     stagingDesc.Format = DXGI_FORMAT_R32_FLOAT;
     stagingDesc.SampleDesc.Count = 1;
-    stagingDesc.SampleDesc.Quality = 0;
     stagingDesc.Usage = D3D11_USAGE_STAGING;
     stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 
     return m_d3dDevice->CreateTexture2D(&stagingDesc, nullptr, &m_lumStaging);
 }
 
+// ========== Environment cubemap ==========
+
+HRESULT Render::CreateEnvironmentCubemap()
+{
+    const UINT size = 256;
+
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = size;
+    desc.Height = size;
+    desc.MipLevels = 0;
+    desc.ArraySize = 6;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE | D3D11_RESOURCE_MISC_GENERATE_MIPS;
+
+    HRESULT hr = m_d3dDevice->CreateTexture2D(&desc, nullptr, &m_envCubeTex);
+    if (FAILED(hr)) return hr;
+
+    // Получаем фактическое число мипов
+    D3D11_TEXTURE2D_DESC actualDesc;
+    m_envCubeTex->GetDesc(&actualDesc);
+    UINT mipCount = actualDesc.MipLevels;
+
+    // Заполняем каждую грань процедурным градиентом
+    std::vector<UINT> pixels(size * size);
+    for (int face = 0; face < 6; face++)
+    {
+        for (UINT y = 0; y < size; y++)
+        {
+            for (UINT x = 0; x < size; x++)
+            {
+                float u = (2.0f * (static_cast<float>(x) + 0.5f) / static_cast<float>(size)) - 1.0f;
+                float v = (2.0f * (static_cast<float>(y) + 0.5f) / static_cast<float>(size)) - 1.0f;
+
+                XMFLOAT3 dir = CubeFaceDir(face, u, v);
+                float len = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+                dir.x /= len; dir.y /= len; dir.z /= len;
+
+                XMFLOAT3 col = EvaluateSky(dir);
+                pixels[y * size + x] = PackRGBA8(col);
+            }
+        }
+
+        UINT sub = D3D11CalcSubresource(0, face, mipCount);
+        m_deviceCtx->UpdateSubresource(m_envCubeTex.Get(), sub, nullptr,
+                                       pixels.data(), size * 4, 0);
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+    srvDesc.Format = actualDesc.Format;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    srvDesc.TextureCube.MostDetailedMip = 0;
+    srvDesc.TextureCube.MipLevels = static_cast<UINT>(-1);
+
+    hr = m_d3dDevice->CreateShaderResourceView(m_envCubeTex.Get(), &srvDesc, &m_envCubeSRV);
+    if (FAILED(hr)) return hr;
+
+    // Автоматически построим мип-цепочку (понадобится для выборки по roughness)
+    m_deviceCtx->GenerateMips(m_envCubeSRV.Get());
+
+    return S_OK;
+}
+
+HRESULT Render::CreateRasterizerStates()
+{
+    D3D11_RASTERIZER_DESC rsDesc = {};
+    rsDesc.FillMode = D3D11_FILL_SOLID;
+    rsDesc.CullMode = D3D11_CULL_BACK;
+    rsDesc.FrontCounterClockwise = FALSE;
+    rsDesc.DepthClipEnable = TRUE;
+    HRESULT hr = m_d3dDevice->CreateRasterizerState(&rsDesc, &m_rsDefault);
+    if (FAILED(hr)) return hr;
+
+    rsDesc.CullMode = D3D11_CULL_FRONT;
+    hr = m_d3dDevice->CreateRasterizerState(&rsDesc, &m_rsFrontCull);
+    if (FAILED(hr)) return hr;
+
+    rsDesc.CullMode = D3D11_CULL_NONE;
+    hr = m_d3dDevice->CreateRasterizerState(&rsDesc, &m_rsNoCull);
+    return hr;
+}
+
 // ========== Полноэкранный quad ==========
 
 HRESULT Render::InitQuadResources()
 {
-    // Компиляция VS для полноэкранного прямоугольника
     UINT shaderFlags = D3DCOMPILE_ENABLE_STRICTNESS;
 #if defined(_DEBUG)
     shaderFlags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
@@ -488,7 +683,6 @@ HRESULT Render::InitQuadResources()
     hr = m_d3dDevice->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, &m_quadVS);
     if (FAILED(hr)) return hr;
 
-    // Input layout для quad: позиция + UV
     D3D11_INPUT_ELEMENT_DESC quadDesc[] =
     {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
@@ -497,7 +691,6 @@ HRESULT Render::InitQuadResources()
     hr = m_d3dDevice->CreateInputLayout(quadDesc, 2, vsCode->GetBufferPointer(), vsCode->GetBufferSize(), &m_quadLayout);
     if (FAILED(hr)) return hr;
 
-    // Четыре вершины полноэкранного прямоугольника
     QuadVertex quadVerts[4] =
     {
         { -1.0f, -1.0f, 0.0f,   0.0f, 1.0f },
@@ -515,7 +708,6 @@ HRESULT Render::InitQuadResources()
     hr = m_d3dDevice->CreateBuffer(&vbDesc, &vbInit, &m_quadVB);
     if (FAILED(hr)) return hr;
 
-    // Два треугольника
     WORD quadIdx[6] = { 0, 1, 2, 1, 3, 2 };
     D3D11_BUFFER_DESC ibDesc = {};
     ibDesc.ByteWidth = sizeof(quadIdx);
@@ -537,29 +729,26 @@ HRESULT Render::InitPostProcessShaders()
 #endif
 
     ComPtr<ID3DBlob> psCode;
+    ComPtr<ID3DBlob> compileErrors;
 
-    // Шейдер вычисления яркости
     HRESULT hr = D3DCompileFromFile(L"LuminanceCalc.ps", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-        "main", "ps_5_0", shaderFlags, 0, &psCode, nullptr);
-    if (FAILED(hr)) return hr;
+        "main", "ps_5_0", shaderFlags, 0, &psCode, &compileErrors);
+    if (FAILED(hr)) { if (compileErrors) OutputDebugStringA(static_cast<const char*>(compileErrors->GetBufferPointer())); return hr; }
     hr = m_d3dDevice->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &m_lumCalcPS);
     if (FAILED(hr)) return hr;
 
-    // Шейдер уменьшения
     hr = D3DCompileFromFile(L"LuminanceDown.ps", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-        "main", "ps_5_0", shaderFlags, 0, &psCode, nullptr);
-    if (FAILED(hr)) return hr;
+        "main", "ps_5_0", shaderFlags, 0, &psCode, &compileErrors);
+    if (FAILED(hr)) { if (compileErrors) OutputDebugStringA(static_cast<const char*>(compileErrors->GetBufferPointer())); return hr; }
     hr = m_d3dDevice->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &m_lumDownPS);
     if (FAILED(hr)) return hr;
 
-    // Шейдер tone mapping
     hr = D3DCompileFromFile(L"ToneMapping.ps", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-        "main", "ps_5_0", shaderFlags, 0, &psCode, nullptr);
-    if (FAILED(hr)) return hr;
+        "main", "ps_5_0", shaderFlags, 0, &psCode, &compileErrors);
+    if (FAILED(hr)) { if (compileErrors) OutputDebugStringA(static_cast<const char*>(compileErrors->GetBufferPointer())); return hr; }
     hr = m_d3dDevice->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &m_tonemapPS);
     if (FAILED(hr)) return hr;
 
-    // Линейный сэмплер с зажатием координат
     D3D11_SAMPLER_DESC sampDesc = {};
     sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -571,13 +760,29 @@ HRESULT Render::InitPostProcessShaders()
     hr = m_d3dDevice->CreateSamplerState(&sampDesc, &m_linearSampler);
     if (FAILED(hr)) return hr;
 
-    // Константный буфер для экспозиции
+    // CB для tone mapping (экспозиция + режим отображения)
     D3D11_BUFFER_DESC cbDesc = {};
     cbDesc.ByteWidth = sizeof(CBTonemap);
     cbDesc.Usage = D3D11_USAGE_DYNAMIC;
     cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     hr = m_d3dDevice->CreateBuffer(&cbDesc, nullptr, &m_cbTonemap);
+    if (FAILED(hr)) return hr;
+
+    // Начальное содержимое CB, чтобы первые кадры не выглядели "выгоревшими"
+    D3D11_MAPPED_SUBRESOURCE init;
+    if (SUCCEEDED(m_deviceCtx->Map(m_cbTonemap.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &init)))
+    {
+        CBTonemap* cb = static_cast<CBTonemap*>(init.pData);
+        cb->exposure = m_currentExposure;
+        cb->displayMode = m_displayMode;
+        cb->pad[0] = cb->pad[1] = 0.0f;
+        m_deviceCtx->Unmap(m_cbTonemap.Get(), 0);
+    }
+
+    // CB для параметров материала
+    cbDesc.ByteWidth = sizeof(CBMaterialData);
+    hr = m_d3dDevice->CreateBuffer(&cbDesc, nullptr, &m_cbMaterial);
     if (FAILED(hr)) return hr;
 
     return S_OK;
@@ -587,135 +792,52 @@ HRESULT Render::InitPostProcessShaders()
 
 HRESULT Render::InitGeometryBuffers()
 {
-    // 24 вершины куба: каждая грань задаётся 4 вершинами с нормалью и цветом.
-    // Лёгкий оттенок на каждой паре граней помогает различать стороны даже без света.
-    SceneVertex vertices[24] =
-    {
-        // Передняя грань (+Z)
-        { {-1.0f, -1.0f,  1.0f}, { 0.0f,  0.0f,  1.0f}, {0.95f, 0.92f, 0.90f, 1.0f} },
-        { { 1.0f, -1.0f,  1.0f}, { 0.0f,  0.0f,  1.0f}, {0.95f, 0.92f, 0.90f, 1.0f} },
-        { { 1.0f,  1.0f,  1.0f}, { 0.0f,  0.0f,  1.0f}, {0.95f, 0.92f, 0.90f, 1.0f} },
-        { {-1.0f,  1.0f,  1.0f}, { 0.0f,  0.0f,  1.0f}, {0.95f, 0.92f, 0.90f, 1.0f} },
+    std::vector<SceneVertex> verts;
+    std::vector<WORD> idx;
+    BuildUVSphere(32, 48, 1.0f, verts, idx);
+    m_sphereIndexCount = static_cast<UINT>(idx.size());
 
-        // Задняя грань (-Z)
-        { { 1.0f, -1.0f, -1.0f}, { 0.0f,  0.0f, -1.0f}, {0.90f, 0.95f, 0.92f, 1.0f} },
-        { {-1.0f, -1.0f, -1.0f}, { 0.0f,  0.0f, -1.0f}, {0.90f, 0.95f, 0.92f, 1.0f} },
-        { {-1.0f,  1.0f, -1.0f}, { 0.0f,  0.0f, -1.0f}, {0.90f, 0.95f, 0.92f, 1.0f} },
-        { { 1.0f,  1.0f, -1.0f}, { 0.0f,  0.0f, -1.0f}, {0.90f, 0.95f, 0.92f, 1.0f} },
-
-        // Левая грань (-X)
-        { {-1.0f, -1.0f, -1.0f}, {-1.0f,  0.0f,  0.0f}, {0.92f, 0.90f, 0.95f, 1.0f} },
-        { {-1.0f, -1.0f,  1.0f}, {-1.0f,  0.0f,  0.0f}, {0.92f, 0.90f, 0.95f, 1.0f} },
-        { {-1.0f,  1.0f,  1.0f}, {-1.0f,  0.0f,  0.0f}, {0.92f, 0.90f, 0.95f, 1.0f} },
-        { {-1.0f,  1.0f, -1.0f}, {-1.0f,  0.0f,  0.0f}, {0.92f, 0.90f, 0.95f, 1.0f} },
-
-        // Правая грань (+X)
-        { { 1.0f, -1.0f,  1.0f}, { 1.0f,  0.0f,  0.0f}, {0.93f, 0.93f, 0.88f, 1.0f} },
-        { { 1.0f, -1.0f, -1.0f}, { 1.0f,  0.0f,  0.0f}, {0.93f, 0.93f, 0.88f, 1.0f} },
-        { { 1.0f,  1.0f, -1.0f}, { 1.0f,  0.0f,  0.0f}, {0.93f, 0.93f, 0.88f, 1.0f} },
-        { { 1.0f,  1.0f,  1.0f}, { 1.0f,  0.0f,  0.0f}, {0.93f, 0.93f, 0.88f, 1.0f} },
-
-        // Верхняя грань (+Y)
-        { {-1.0f,  1.0f,  1.0f}, { 0.0f,  1.0f,  0.0f}, {0.98f, 0.98f, 0.96f, 1.0f} },
-        { { 1.0f,  1.0f,  1.0f}, { 0.0f,  1.0f,  0.0f}, {0.98f, 0.98f, 0.96f, 1.0f} },
-        { { 1.0f,  1.0f, -1.0f}, { 0.0f,  1.0f,  0.0f}, {0.98f, 0.98f, 0.96f, 1.0f} },
-        { {-1.0f,  1.0f, -1.0f}, { 0.0f,  1.0f,  0.0f}, {0.98f, 0.98f, 0.96f, 1.0f} },
-
-        // Нижняя грань (-Y)
-        { {-1.0f, -1.0f, -1.0f}, { 0.0f, -1.0f,  0.0f}, {0.85f, 0.85f, 0.85f, 1.0f} },
-        { { 1.0f, -1.0f, -1.0f}, { 0.0f, -1.0f,  0.0f}, {0.85f, 0.85f, 0.85f, 1.0f} },
-        { { 1.0f, -1.0f,  1.0f}, { 0.0f, -1.0f,  0.0f}, {0.85f, 0.85f, 0.85f, 1.0f} },
-        { {-1.0f, -1.0f,  1.0f}, { 0.0f, -1.0f,  0.0f}, {0.85f, 0.85f, 0.85f, 1.0f} }
-    };
-
-    // 36 индексов (CW при виде снаружи)
-    WORD indices[36] =
-    {
-        0,  2,  1,   0,  3,  2,    // +Z
-        4,  6,  5,   4,  7,  6,    // -Z
-        8, 10,  9,   8, 11, 10,    // -X
-       12, 14, 13,  12, 15, 14,    // +X
-       16, 18, 17,  16, 19, 18,    // +Y
-       20, 22, 21,  20, 23, 22     // -Y
-    };
-
-    // Vertex buffer
     D3D11_BUFFER_DESC vbDesc = {};
-    vbDesc.ByteWidth = sizeof(vertices);
+    vbDesc.ByteWidth = static_cast<UINT>(verts.size() * sizeof(SceneVertex));
     vbDesc.Usage = D3D11_USAGE_DEFAULT;
     vbDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-
     D3D11_SUBRESOURCE_DATA vbInit = {};
-    vbInit.pSysMem = vertices;
+    vbInit.pSysMem = verts.data();
+    HRESULT hr = m_d3dDevice->CreateBuffer(&vbDesc, &vbInit, &m_sphereVB);
+    if (FAILED(hr)) return hr;
 
-    HRESULT hr = m_d3dDevice->CreateBuffer(&vbDesc, &vbInit, &m_cubeVB);
-    if (FAILED(hr))
-    {
-        OutputDebugString(L"[ERROR] Не удалось создать vertex buffer\n");
-        return hr;
-    }
-
-    // Index buffer
     D3D11_BUFFER_DESC ibDesc = {};
-    ibDesc.ByteWidth = sizeof(indices);
+    ibDesc.ByteWidth = static_cast<UINT>(idx.size() * sizeof(WORD));
     ibDesc.Usage = D3D11_USAGE_DEFAULT;
     ibDesc.BindFlags = D3D11_BIND_INDEX_BUFFER;
-
     D3D11_SUBRESOURCE_DATA ibInit = {};
-    ibInit.pSysMem = indices;
+    ibInit.pSysMem = idx.data();
+    hr = m_d3dDevice->CreateBuffer(&ibDesc, &ibInit, &m_sphereIB);
+    if (FAILED(hr)) return hr;
 
-    hr = m_d3dDevice->CreateBuffer(&ibDesc, &ibInit, &m_cubeIB);
-    if (FAILED(hr))
-    {
-        OutputDebugString(L"[ERROR] Не удалось создать index buffer\n");
-        return hr;
-    }
-
-    // CB для мировой матрицы (обновляется через UpdateSubresource)
     D3D11_BUFFER_DESC cbDesc = {};
     cbDesc.ByteWidth = sizeof(CBWorld);
-    cbDesc.Usage = D3D11_USAGE_DEFAULT;
+    cbDesc.Usage = D3D11_USAGE_DYNAMIC;
     cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-
+    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     hr = m_d3dDevice->CreateBuffer(&cbDesc, nullptr, &m_cbWorld);
-    if (FAILED(hr))
-    {
-        OutputDebugString(L"[ERROR] Не удалось создать CB world\n");
-        return hr;
-    }
+    if (FAILED(hr)) return hr;
 
-    // CB для view-projection (обновляется через Map/Unmap)
     cbDesc.ByteWidth = sizeof(CBViewProjection);
-    cbDesc.Usage = D3D11_USAGE_DYNAMIC;
-    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-
     hr = m_d3dDevice->CreateBuffer(&cbDesc, nullptr, &m_cbViewProj);
-    if (FAILED(hr))
-    {
-        OutputDebugString(L"[ERROR] Не удалось создать CB view-projection\n");
-        return hr;
-    }
+    if (FAILED(hr)) return hr;
 
-    // CB для источников света
     cbDesc.ByteWidth = sizeof(CBLightData);
-    cbDesc.Usage = D3D11_USAGE_DYNAMIC;
-    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-
     hr = m_d3dDevice->CreateBuffer(&cbDesc, nullptr, &m_cbLights);
-    if (FAILED(hr))
-    {
-        OutputDebugString(L"[ERROR] Не удалось создать CB lights\n");
-        return hr;
-    }
+    if (FAILED(hr)) return hr;
 
     return S_OK;
 }
 
-// ========== Компиляция шейдеров ==========
+// ========== Компиляция шейдеров сцены ==========
 
 HRESULT Render::CompileAndCreateShaders()
 {
-    // В Debug дополнительно включаем отладочную информацию в шейдерах
     UINT shaderFlags = D3DCOMPILE_ENABLE_STRICTNESS;
 #if defined(_DEBUG)
     shaderFlags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
@@ -724,74 +846,34 @@ HRESULT Render::CompileAndCreateShaders()
     ComPtr<ID3DBlob> vsCode;
     ComPtr<ID3DBlob> compileErrors;
 
-    // --- Vertex Shader ---
-    HRESULT hr = D3DCompileFromFile(
-        L"VertexShader.vs",
-        nullptr,
-        D3D_COMPILE_STANDARD_FILE_INCLUDE,
-        "main",
-        "vs_5_0",
-        shaderFlags,
-        0,
-        &vsCode,
-        &compileErrors
-    );
+    // --- Scene VS ---
+    HRESULT hr = D3DCompileFromFile(L"VertexShader.vs", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        "main", "vs_5_0", shaderFlags, 0, &vsCode, &compileErrors);
     if (FAILED(hr))
     {
-        if (compileErrors)
-            OutputDebugStringA(static_cast<const char*>(compileErrors->GetBufferPointer()));
-        OutputDebugString(L"[ERROR] Компиляция vertex shader не удалась\n");
+        if (compileErrors) OutputDebugStringA(static_cast<const char*>(compileErrors->GetBufferPointer()));
+        OutputDebugString(L"[ERROR] Компиляция VertexShader.vs не удалась\n");
         return hr;
     }
 
-    hr = m_d3dDevice->CreateVertexShader(
-        vsCode->GetBufferPointer(),
-        vsCode->GetBufferSize(),
-        nullptr,
-        &m_sceneVS
-    );
+    hr = m_d3dDevice->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, &m_sceneVS);
+    if (FAILED(hr)) return hr;
 
-    if (FAILED(hr))
-    {
-        OutputDebugString(L"[ERROR] CreateVertexShader не удался\n");
-        return hr;
-    }
-
-    // --- Pixel Shader ---
+    // --- Scene PS (PBR) ---
     ComPtr<ID3DBlob> psCode;
-    hr = D3DCompileFromFile(
-        L"PixelShader.ps",
-        nullptr,
-        D3D_COMPILE_STANDARD_FILE_INCLUDE,
-        "main",
-        "ps_5_0",
-        shaderFlags,
-        0,
-        &psCode,
-        &compileErrors
-    );
+    hr = D3DCompileFromFile(L"PixelShader.ps", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        "main", "ps_5_0", shaderFlags, 0, &psCode, &compileErrors);
     if (FAILED(hr))
     {
-        if (compileErrors)
-            OutputDebugStringA(static_cast<const char*>(compileErrors->GetBufferPointer()));
-        OutputDebugString(L"[ERROR] Компиляция pixel shader не удалась\n");
+        if (compileErrors) OutputDebugStringA(static_cast<const char*>(compileErrors->GetBufferPointer()));
+        OutputDebugString(L"[ERROR] Компиляция PixelShader.ps не удалась\n");
         return hr;
     }
 
-    hr = m_d3dDevice->CreatePixelShader(
-        psCode->GetBufferPointer(),
-        psCode->GetBufferSize(),
-        nullptr,
-        &m_scenePS
-    );
+    hr = m_d3dDevice->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &m_scenePS);
+    if (FAILED(hr)) return hr;
 
-    if (FAILED(hr))
-    {
-        OutputDebugString(L"[ERROR] CreatePixelShader не удался\n");
-        return hr;
-    }
-
-    // --- Input Layout (позиция + нормаль + цвет float4) ---
+    // --- Input layout ---
     D3D11_INPUT_ELEMENT_DESC inputDesc[] =
     {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
@@ -799,19 +881,35 @@ HRESULT Render::CompileAndCreateShaders()
         { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT,  0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0 }
     };
 
-    hr = m_d3dDevice->CreateInputLayout(
-        inputDesc,
-        3,
-        vsCode->GetBufferPointer(),
-        vsCode->GetBufferSize(),
-        &m_sceneLayout
-    );
+    hr = m_d3dDevice->CreateInputLayout(inputDesc, 3,
+        vsCode->GetBufferPointer(), vsCode->GetBufferSize(), &m_sceneLayout);
+    if (FAILED(hr)) return hr;
 
+    // --- Sky VS ---
+    ComPtr<ID3DBlob> skyVsCode;
+    hr = D3DCompileFromFile(L"SkyVS.vs", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        "main", "vs_5_0", shaderFlags, 0, &skyVsCode, &compileErrors);
     if (FAILED(hr))
     {
-        OutputDebugString(L"[ERROR] CreateInputLayout не удался\n");
+        if (compileErrors) OutputDebugStringA(static_cast<const char*>(compileErrors->GetBufferPointer()));
+        OutputDebugString(L"[ERROR] Компиляция SkyVS.vs не удалась\n");
         return hr;
     }
+    hr = m_d3dDevice->CreateVertexShader(skyVsCode->GetBufferPointer(), skyVsCode->GetBufferSize(), nullptr, &m_skyVS);
+    if (FAILED(hr)) return hr;
+
+    // --- Sky PS ---
+    ComPtr<ID3DBlob> skyPsCode;
+    hr = D3DCompileFromFile(L"SkyPS.ps", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        "main", "ps_5_0", shaderFlags, 0, &skyPsCode, &compileErrors);
+    if (FAILED(hr))
+    {
+        if (compileErrors) OutputDebugStringA(static_cast<const char*>(compileErrors->GetBufferPointer()));
+        OutputDebugString(L"[ERROR] Компиляция SkyPS.ps не удалась\n");
+        return hr;
+    }
+    hr = m_d3dDevice->CreatePixelShader(skyPsCode->GetBufferPointer(), skyPsCode->GetBufferSize(), nullptr, &m_skyPS);
+    if (FAILED(hr)) return hr;
 
     return S_OK;
 }
@@ -824,12 +922,14 @@ void Render::LabelD3DResources()
     SetObjectLabel(m_pSwapChain, "Primary SwapChain");
     SetObjectLabel(m_backBufferRTV, "BackBuffer RTV");
     SetObjectLabel(m_depthDSV, "Depth DSV");
-    SetObjectLabel(m_cubeVB, "Cube VB");
-    SetObjectLabel(m_cubeIB, "Cube IB");
+    SetObjectLabel(m_sphereVB, "Sphere VB");
+    SetObjectLabel(m_sphereIB, "Sphere IB");
     SetObjectLabel(m_cbWorld, "CB World");
     SetObjectLabel(m_cbViewProj, "CB ViewProj");
     SetObjectLabel(m_sceneVS, "Scene VS");
-    SetObjectLabel(m_scenePS, "Scene PS");
+    SetObjectLabel(m_scenePS, "Scene PS (PBR)");
+    SetObjectLabel(m_skyVS, "Sky VS");
+    SetObjectLabel(m_skyPS, "Sky PS");
 #endif
 }
 
@@ -840,12 +940,11 @@ void Render::RenderFrame()
     if (m_debugAnnotation)
         m_debugAnnotation->BeginEvent(L"Frame Render");
 
-    // Заливка фона и очистка глубины (рисуем в HDR текстуру)
-    float bgColor[4] = { 0.1f, 0.05f, 0.2f, 1.0f };
+    float bgColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     m_deviceCtx->ClearRenderTargetView(m_hdrRTV.Get(), bgColor);
     m_deviceCtx->ClearDepthStencilView(m_depthDSV.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
 
-    // Привязка HDR render target + depth
+    // Привязка HDR render target
     ID3D11RenderTargetView* rtvs[] = { m_hdrRTV.Get() };
     m_deviceCtx->OMSetRenderTargets(1, rtvs, m_depthDSV.Get());
 
@@ -854,55 +953,88 @@ void Render::RenderFrame()
     D3D11_VIEWPORT vp = { 0, 0, static_cast<float>(rc.right - rc.left), static_cast<float>(rc.bottom - rc.top), 0, 1 };
     m_deviceCtx->RSSetViewports(1, &vp);
 
-    // Обновление матриц и буферов
     UpdateMatrices();
 
-    // Привязка буферов к шейдерам
-    ID3D11Buffer* vsCBs[] = { m_cbWorld.Get(), m_cbViewProj.Get(), m_cbLights.Get() };
-    m_deviceCtx->VSSetConstantBuffers(0, 3, vsCBs);
+    // Общие привязки
+    m_deviceCtx->VSSetConstantBuffers(0, 1, m_cbWorld.GetAddressOf());
+    m_deviceCtx->VSSetConstantBuffers(1, 1, m_cbViewProj.GetAddressOf());
     m_deviceCtx->PSSetConstantBuffers(2, 1, m_cbLights.GetAddressOf());
+    m_deviceCtx->PSSetConstantBuffers(3, 1, m_cbMaterial.GetAddressOf());
+    m_deviceCtx->PSSetShaderResources(0, 1, m_envCubeSRV.GetAddressOf());
+    m_deviceCtx->PSSetSamplers(0, 1, m_linearSampler.GetAddressOf());
 
-    // Отрисовка куба
-    DrawGeometry();
+    // Установка VB/IB/layout для сферы
+    UINT stride = sizeof(SceneVertex);
+    UINT offset = 0;
+    m_deviceCtx->IASetVertexBuffers(0, 1, m_sphereVB.GetAddressOf(), &stride, &offset);
+    m_deviceCtx->IASetIndexBuffer(m_sphereIB.Get(), DXGI_FORMAT_R16_UINT, 0);
+    m_deviceCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    m_deviceCtx->IASetInputLayout(m_sceneLayout.Get());
 
-    // Вычисление средней яркости и eye adaptation
+    // Сначала environment
+    DrawSky();
+
+    // Затем сетка сфер
+    DrawSphereGrid();
+
+    // Вычисление средней яркости и экспозиции
     ComputeAverageLuminance();
 
-    // Переключение на back buffer и tone mapping
+    // Tone mapping в back buffer
     m_deviceCtx->OMSetRenderTargets(1, m_backBufferRTV.GetAddressOf(), nullptr);
     m_deviceCtx->ClearRenderTargetView(m_backBufferRTV.Get(), bgColor);
-
     ApplyToneMapping();
 
     if (m_debugAnnotation)
         m_debugAnnotation->EndEvent();
 
-    // ImGui: панель управления сценой
+    // ImGui панель
     if (m_imguiReady)
     {
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
 
-        ImGui::SetNextWindowSize(ImVec2(280, 0), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(310, 0), ImGuiCond_FirstUseEver);
         ImGui::Begin("Scene Controls");
 
-        const char* lightNames[] = { "Red", "Green", "Blue" };
-        ImVec4 labelColors[] = {
-            ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
-            ImVec4(0.3f, 1.0f, 0.3f, 1.0f),
-            ImVec4(0.4f, 0.4f, 1.0f, 1.0f)
-        };
-        static const float presets[] = { 1.0f, 10.0f, 100.0f };
+        // Режим отображения
+        if (ImGui::CollapsingHeader("Display Mode", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            const char* modeNames[] = { "PBR", "Normal Distribution (D)", "Geometry (G)", "Fresnel (F)" };
+            for (int m = 0; m < 4; ++m)
+            {
+                if (ImGui::RadioButton(modeNames[m], m_displayMode == m))
+                    m_displayMode = m;
+            }
+        }
 
+        // Параметры материала
+        if (ImGui::CollapsingHeader("Material", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::Text("Grid: rows = roughness, cols = metalness");
+            float rgb[3] = { m_matAlbedo.x, m_matAlbedo.y, m_matAlbedo.z };
+            if (ImGui::ColorEdit3("Albedo", rgb))
+            {
+                m_matAlbedo = XMFLOAT3(rgb[0], rgb[1], rgb[2]);
+            }
+        }
+
+        // Точечные источники
         if (ImGui::CollapsingHeader("Point Lights", ImGuiTreeNodeFlags_DefaultOpen))
         {
+            const char* lightNames[] = { "Warm", "Cool", "Fill" };
+            ImVec4 labelColors[] = {
+                ImVec4(1.0f, 0.7f, 0.3f, 1.0f),
+                ImVec4(0.4f, 0.7f, 1.0f, 1.0f),
+                ImVec4(0.8f, 0.8f, 0.8f, 1.0f)
+            };
+            static const float presets[] = { 1.0f, 10.0f, 100.0f };
             for (int i = 0; i < static_cast<int>(m_lights.size()); ++i)
             {
                 ImGui::PushID(i);
                 ImGui::TextColored(labelColors[i], "%s", lightNames[i]);
                 ImGui::SameLine(70);
-
                 for (int p = 0; p < 3; ++p)
                 {
                     if (p > 0) ImGui::SameLine();
@@ -920,7 +1052,7 @@ void Render::RenderFrame()
             }
         }
 
-        if (ImGui::CollapsingHeader("Tone Mapping Info", ImGuiTreeNodeFlags_DefaultOpen))
+        if (ImGui::CollapsingHeader("Tone Mapping Info"))
         {
             ImGui::Text("Avg luminance: %.4f", m_adaptedLuminance);
             ImGui::Text("Exposure:      %.4f", m_currentExposure);
@@ -935,81 +1067,128 @@ void Render::RenderFrame()
     m_pSwapChain->Present(1, 0);
 }
 
-void Render::DrawGeometry()
+// ========== Отрисовка окружения ==========
+
+void Render::DrawSky()
 {
-    // Сборка графического конвейера
-    UINT vertexStride = sizeof(SceneVertex);
-    UINT vertexOffset = 0;
-    m_deviceCtx->IASetVertexBuffers(0, 1, m_cubeVB.GetAddressOf(), &vertexStride, &vertexOffset);
-    m_deviceCtx->IASetIndexBuffer(m_cubeIB.Get(), DXGI_FORMAT_R16_UINT, 0);
-    m_deviceCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    m_deviceCtx->IASetInputLayout(m_sceneLayout.Get());
+    // В режимах визуализации D/G/F окружение не отрисовываем, чтобы не мешало анализу
+    if (m_displayMode != 0)
+        return;
+
+    if (m_debugAnnotation) m_debugAnnotation->BeginEvent(L"Sky");
+
+    // World: сфера увеличена и следует за камерой
+    XMMATRIX sky = XMMatrixScaling(50.0f, 50.0f, 50.0f)
+                 * XMMatrixTranslation(m_camPosition.x, m_camPosition.y, m_camPosition.z);
+    XMMATRIX skyT = XMMatrixTranspose(sky);
+
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (SUCCEEDED(m_deviceCtx->Map(m_cbWorld.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+    {
+        memcpy(mapped.pData, &skyT, sizeof(XMMATRIX));
+        m_deviceCtx->Unmap(m_cbWorld.Get(), 0);
+    }
+
+    m_deviceCtx->RSSetState(m_rsFrontCull.Get());
+    m_deviceCtx->VSSetShader(m_skyVS.Get(), nullptr, 0);
+    m_deviceCtx->PSSetShader(m_skyPS.Get(), nullptr, 0);
+    m_deviceCtx->DrawIndexed(m_sphereIndexCount, 0, 0);
+
+    m_deviceCtx->RSSetState(m_rsDefault.Get());
+
+    if (m_debugAnnotation) m_debugAnnotation->EndEvent();
+}
+
+// ========== Сетка сфер ==========
+
+void Render::DrawSphereGrid()
+{
+    if (m_debugAnnotation) m_debugAnnotation->BeginEvent(L"Sphere Grid");
 
     m_deviceCtx->VSSetShader(m_sceneVS.Get(), nullptr, 0);
     m_deviceCtx->PSSetShader(m_scenePS.Get(), nullptr, 0);
 
-    // Отрисовка куба с меткой
-    if (m_debugAnnotation)
-        m_debugAnnotation->BeginEvent(L"Draw Cube");
+    const int N = GRID_SIZE;
+    const float step = GRID_SPACING;
+    const float half = step * (N - 1) * 0.5f;
+    const float scale = SPHERE_RADIUS;
 
-    m_deviceCtx->DrawIndexed(36, 0, 0);
+    for (int row = 0; row < N; ++row)
+    {
+        for (int col = 0; col < N; ++col)
+        {
+            float cx = -half + col * step;
+            float cy = -half + row * step;
 
-    if (m_debugAnnotation)
-        m_debugAnnotation->EndEvent();
+            // Материал: метал по горизонтали, roughness по вертикали
+            float metal = static_cast<float>(col) / static_cast<float>(N - 1);
+            float rough = (std::max)(0.05f, static_cast<float>(row) / static_cast<float>(N - 1));
+
+            // World matrix
+            XMMATRIX world = XMMatrixScaling(scale, scale, scale)
+                           * XMMatrixTranslation(cx, cy, 0.0f);
+            XMMATRIX worldT = XMMatrixTranspose(world);
+
+            D3D11_MAPPED_SUBRESOURCE mapped;
+            if (SUCCEEDED(m_deviceCtx->Map(m_cbWorld.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            {
+                memcpy(mapped.pData, &worldT, sizeof(XMMATRIX));
+                m_deviceCtx->Unmap(m_cbWorld.Get(), 0);
+            }
+
+            // Материал
+            CBMaterialData matData;
+            matData.albedo = XMFLOAT4(m_matAlbedo.x, m_matAlbedo.y, m_matAlbedo.z, 1.0f);
+            matData.metalness = metal;
+            matData.roughness = rough;
+            matData.displayMode = m_displayMode;
+            matData.pad0 = 0.0f;
+            matData.cameraPos = XMFLOAT4(m_camPosition.x, m_camPosition.y, m_camPosition.z, 1.0f);
+
+            if (SUCCEEDED(m_deviceCtx->Map(m_cbMaterial.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            {
+                memcpy(mapped.pData, &matData, sizeof(CBMaterialData));
+                m_deviceCtx->Unmap(m_cbMaterial.Get(), 0);
+            }
+
+            m_deviceCtx->DrawIndexed(m_sphereIndexCount, 0, 0);
+        }
+    }
+
+    if (m_debugAnnotation) m_debugAnnotation->EndEvent();
 }
 
 // ========== Обновление матриц и источников света ==========
 
 void Render::UpdateMatrices()
 {
-    // Вращение куба вокруг оси Y (если включено автовращение)
-    if (m_autoRotate)
-    {
-        m_cubeAngle += 0.005f;
-        if (m_cubeAngle > XM_2PI)
-            m_cubeAngle -= XM_2PI;
-    }
-
-    XMMATRIX worldMtx = XMMatrixRotationY(m_cubeAngle);
-    XMMATRIX worldT = XMMatrixTranspose(worldMtx);
-    m_deviceCtx->UpdateSubresource(m_cbWorld.Get(), 0, nullptr, &worldT, 0, 0);
-
-    // Направление взгляда камеры из углов yaw/pitch
+    // Матрица вида из yaw/pitch
     XMVECTOR lookDir = XMVectorSet(
         cosf(m_camPitch) * sinf(m_camYaw),
         sinf(m_camPitch),
         cosf(m_camPitch) * cosf(m_camYaw),
         0.0f
     );
-
     XMVECTOR eyePos = XMLoadFloat3(&m_camPosition);
     XMVECTOR target = XMVectorAdd(eyePos, lookDir);
     XMVECTOR upDir = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
-
     XMMATRIX viewMtx = XMMatrixLookAtLH(eyePos, target, upDir);
 
-    // Перспективная проекция
     RECT rc;
     GetClientRect(m_hWnd, &rc);
     float aspectRatio = static_cast<float>(rc.right - rc.left) / static_cast<float>(rc.bottom - rc.top);
-    XMMATRIX projMtx = XMMatrixPerspectiveFovLH(XM_PIDIV4, aspectRatio, 0.1f, 100.0f);
+    XMMATRIX projMtx = XMMatrixPerspectiveFovLH(XM_PIDIV4, aspectRatio, 0.1f, 200.0f);
 
-    XMMATRIX vpMtx = viewMtx * projMtx;
-    XMMATRIX vpT = XMMatrixTranspose(vpMtx);
+    XMMATRIX vpT = XMMatrixTranspose(viewMtx * projMtx);
 
-    // Запись view-projection через Map/Unmap
-    D3D11_MAPPED_SUBRESOURCE mapData;
-    HRESULT hr = m_deviceCtx->Map(m_cbViewProj.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapData);
-    if (SUCCEEDED(hr))
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (SUCCEEDED(m_deviceCtx->Map(m_cbViewProj.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
     {
-        memcpy(mapData.pData, &vpT, sizeof(XMMATRIX));
+        memcpy(mapped.pData, &vpT, sizeof(XMMATRIX));
         m_deviceCtx->Unmap(m_cbViewProj.Get(), 0);
     }
 
-    m_deviceCtx->VSSetConstantBuffers(0, 1, m_cbWorld.GetAddressOf());
-    m_deviceCtx->VSSetConstantBuffers(1, 1, m_cbViewProj.GetAddressOf());
-
-    // Заполнение буфера источников света
+    // Источники света
     CBLightData lightData;
     lightData.lightCount = XMINT4(static_cast<int>(m_lights.size()), 0, 0, 0);
     for (size_t i = 0; i < m_lights.size(); ++i)
@@ -1019,29 +1198,33 @@ void Render::UpdateMatrices()
     }
     lightData.ambient = XMFLOAT4(0.08f, 0.08f, 0.08f, 1.0f);
 
-    if (SUCCEEDED(m_deviceCtx->Map(m_cbLights.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapData)))
+    if (SUCCEEDED(m_deviceCtx->Map(m_cbLights.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
     {
-        memcpy(mapData.pData, &lightData, sizeof(lightData));
+        memcpy(mapped.pData, &lightData, sizeof(lightData));
         m_deviceCtx->Unmap(m_cbLights.Get(), 0);
     }
 }
 
-// ========== Вычисление средней яркости (через уменьшение текстур) ==========
+// ========== Вычисление средней яркости ==========
 
 void Render::ComputeAverageLuminance()
 {
     if (m_lumChain.empty()) return;
 
-    // Запоминаем текущие render targets
+    if (m_debugAnnotation) m_debugAnnotation->BeginEvent(L"Luminance");
+
     ComPtr<ID3D11RenderTargetView> prevRTV;
     ComPtr<ID3D11DepthStencilView> prevDSV;
     m_deviceCtx->OMGetRenderTargets(1, &prevRTV, &prevDSV);
+
+    // Полноэкранному квадру нужен растеризатор без отсечения граней
+    m_deviceCtx->RSSetState(m_rsNoCull.Get());
 
     D3D11_VIEWPORT vp = {};
     vp.MinDepth = 0;
     vp.MaxDepth = 1;
 
-    // Шаг 1: HDR текстура → лог-яркость (уровень 0)
+    // Шаг 1: HDR → лог-яркость (уровень 0)
     {
         auto& dst = m_lumChain[0];
         vp.Width = static_cast<float>(dst.width);
@@ -1065,12 +1248,12 @@ void Render::ComputeAverageLuminance()
         m_deviceCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_deviceCtx->DrawIndexed(6, 0, 0);
 
-        // Отвязать SRV
         ID3D11ShaderResourceView* nullSRV = nullptr;
         m_deviceCtx->PSSetShaderResources(0, 1, &nullSRV);
     }
 
-    // Шаг 2: последовательное уменьшение до 1x1 (с линейной фильтрацией)
+    // Шаг 2: последовательное уменьшение до 1x1
+    m_deviceCtx->PSSetShader(m_lumDownPS.Get(), nullptr, 0);
     for (size_t i = 1; i < m_lumChain.size(); ++i)
     {
         auto& src = m_lumChain[i - 1];
@@ -1084,17 +1267,14 @@ void Render::ComputeAverageLuminance()
         float black[4] = { 0, 0, 0, 0 };
         m_deviceCtx->ClearRenderTargetView(dst.rtv.Get(), black);
 
-        m_deviceCtx->PSSetShader(m_lumDownPS.Get(), nullptr, 0);
         m_deviceCtx->PSSetShaderResources(0, 1, src.srv.GetAddressOf());
-        m_deviceCtx->PSSetSamplers(0, 1, m_linearSampler.GetAddressOf());
-
         m_deviceCtx->DrawIndexed(6, 0, 0);
 
         ID3D11ShaderResourceView* nullSRV = nullptr;
         m_deviceCtx->PSSetShaderResources(0, 1, &nullSRV);
     }
 
-    // Копирование финального 1x1 уровня в staging-текстуру для чтения на CPU
+    // Копирование 1x1 в staging
     auto& lastLevel = m_lumChain.back();
     m_deviceCtx->CopyResource(m_lumStaging.Get(), lastLevel.texture.Get());
 
@@ -1104,36 +1284,32 @@ void Render::ComputeAverageLuminance()
         float meanLogL = *static_cast<float*>(mapped.pData);
         m_deviceCtx->Unmap(m_lumStaging.Get(), 0);
 
-        // Обратное преобразование из лог-пространства
         float sceneLum = expf(meanLogL) - 1.0f;
         if (sceneLum < 0.001f) sceneLum = 0.001f;
 
-        // Дельта времени
         auto now = std::chrono::steady_clock::now();
         float frameDt = std::chrono::duration<float>(now - m_prevFrameTime).count();
         m_prevFrameTime = now;
 
-        // Плавная адаптация (экспоненциальное сглаживание)
         float smoothing = 1.0f - expf(-frameDt / m_adaptationSpeed);
         m_adaptedLuminance += (sceneLum - m_adaptedLuminance) * smoothing;
         if (m_adaptedLuminance < 0.001f) m_adaptedLuminance = 0.001f;
 
-        // Автоматическая экспозиция (Reinhard key value)
         float key = 1.03f - 2.0f / (2.0f + log10f(m_adaptedLuminance + 1.0f));
         m_currentExposure = key / m_adaptedLuminance;
 
-        // Запись экспозиции в CB для tone mapping
+        // Записываем в tonemap CB
         D3D11_MAPPED_SUBRESOURCE cbMap;
         if (SUCCEEDED(m_deviceCtx->Map(m_cbTonemap.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &cbMap)))
         {
             CBTonemap* cb = static_cast<CBTonemap*>(cbMap.pData);
             cb->exposure = m_currentExposure;
-            cb->pad[0] = cb->pad[1] = cb->pad[2] = 0.0f;
+            cb->displayMode = m_displayMode;
+            cb->pad[0] = cb->pad[1] = 0.0f;
             m_deviceCtx->Unmap(m_cbTonemap.Get(), 0);
         }
     }
 
-    // Восстановление предыдущих render targets и viewport
     m_deviceCtx->OMSetRenderTargets(1, prevRTV.GetAddressOf(), prevDSV.Get());
     RECT rc;
     GetClientRect(m_hWnd, &rc);
@@ -1142,27 +1318,23 @@ void Render::ComputeAverageLuminance()
     vp.TopLeftX = 0;
     vp.TopLeftY = 0;
     m_deviceCtx->RSSetViewports(1, &vp);
+
+    if (m_debugAnnotation) m_debugAnnotation->EndEvent();
 }
 
 // ========== Tone Mapping ==========
 
 void Render::ApplyToneMapping()
 {
-    // Back buffer уже установлен как render target
+    if (m_debugAnnotation) m_debugAnnotation->BeginEvent(L"Tone Mapping");
+
     m_deviceCtx->VSSetShader(m_quadVS.Get(), nullptr, 0);
     m_deviceCtx->PSSetShader(m_tonemapPS.Get(), nullptr, 0);
     m_deviceCtx->PSSetShaderResources(0, 1, m_hdrSRV.GetAddressOf());
     m_deviceCtx->PSSetSamplers(0, 1, m_linearSampler.GetAddressOf());
     m_deviceCtx->PSSetConstantBuffers(0, 1, m_cbTonemap.GetAddressOf());
 
-    // Растеризатор без отсечения граней для полноэкранного quad
-    D3D11_RASTERIZER_DESC rsDesc = {};
-    rsDesc.FillMode = D3D11_FILL_SOLID;
-    rsDesc.CullMode = D3D11_CULL_NONE;
-    rsDesc.FrontCounterClockwise = FALSE;
-    ComPtr<ID3D11RasterizerState> rsNoCull;
-    m_d3dDevice->CreateRasterizerState(&rsDesc, &rsNoCull);
-    m_deviceCtx->RSSetState(rsNoCull.Get());
+    m_deviceCtx->RSSetState(m_rsNoCull.Get());
 
     UINT stride = sizeof(QuadVertex);
     UINT offset = 0;
@@ -1172,9 +1344,12 @@ void Render::ApplyToneMapping()
     m_deviceCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_deviceCtx->DrawIndexed(6, 0, 0);
 
-    // Отвязать SRV
     ID3D11ShaderResourceView* nullSRV = nullptr;
     m_deviceCtx->PSSetShaderResources(0, 1, &nullSRV);
+
+    m_deviceCtx->RSSetState(m_rsDefault.Get());
+
+    if (m_debugAnnotation) m_debugAnnotation->EndEvent();
 }
 
 // ========== Управление камерой ==========
@@ -1208,8 +1383,6 @@ void Render::OrbitAroundTarget(float dx, float dy)
     if (dist < 0.001f) dist = 0.001f;
 
     XMVECTOR n = offset / dist;
-
-    // Перевод в сферические координаты (azimuth, elevation)
     float ny = (std::max)(-1.0f, (std::min)(1.0f, XMVectorGetY(n)));
     float elevation = asinf(ny);
     float azimuth = atan2f(XMVectorGetZ(n), XMVectorGetX(n));
@@ -1234,18 +1407,13 @@ void Render::ZoomCamera(float delta)
     float dist = XMVectorGetX(XMVector3Length(offset));
 
     dist += delta;
-    if (dist < 0.5f) dist = 0.5f;
+    if (dist < 2.0f) dist = 2.0f;
 
     XMVECTOR n = offset / XMVector3Length(offset);
     XMStoreFloat3(&m_camPosition, pivot + dist * n);
 }
 
-void Render::ToggleAutoRotate()
-{
-    m_autoRotate = !m_autoRotate;
-}
-
-// ========== Переключение яркости источников ==========
+// ========== Свет и режим отображения ==========
 
 void Render::CycleLightBrightness(int lightIndex)
 {
@@ -1253,14 +1421,16 @@ void Render::CycleLightBrightness(int lightIndex)
         return;
 
     float current = m_lights[lightIndex].color.w;
+    if (current < 5.0f)       m_lights[lightIndex].color.w = 10.0f;
+    else if (current < 50.0f) m_lights[lightIndex].color.w = 100.0f;
+    else                      m_lights[lightIndex].color.w = 1.0f;
+}
 
-    // Циклическое переключение: 1 → 10 → 100 → 1
-    if (current < 5.0f)
-        m_lights[lightIndex].color.w = 10.0f;
-    else if (current < 50.0f)
-        m_lights[lightIndex].color.w = 100.0f;
-    else
-        m_lights[lightIndex].color.w = 1.0f;
+void Render::SetDisplayMode(int mode)
+{
+    if (mode < 0) mode = 0;
+    if (mode > 3) mode = 3;
+    m_displayMode = mode;
 }
 
 // ========== Обработка изменения размера окна ==========
@@ -1270,7 +1440,6 @@ void Render::OnWindowResize(HWND hWnd)
     if (!m_pSwapChain)
         return;
 
-    // Отвязываем текущие render targets перед пересозданием
     m_deviceCtx->OMSetRenderTargets(0, nullptr, nullptr);
     m_backBufferRTV.Reset();
     m_depthDSV.Reset();
@@ -1287,7 +1456,8 @@ void Render::OnWindowResize(HWND hWnd)
     UINT newW = rc.right - rc.left;
     UINT newH = rc.bottom - rc.top;
 
-    // Перестраиваем буферы swap chain под новый размер окна
+    if (newW == 0 || newH == 0) return;
+
     HRESULT hr = m_pSwapChain->ResizeBuffers(0, newW, newH, DXGI_FORMAT_UNKNOWN, 0);
     if (FAILED(hr))
     {
@@ -1295,31 +1465,8 @@ void Render::OnWindowResize(HWND hWnd)
         return;
     }
 
-    hr = CreateBackBufferRTV();
-    if (FAILED(hr))
-    {
-        OutputDebugString(L"[ERROR] Пересоздание RTV не удалось\n");
-        return;
-    }
-
-    hr = CreateDepthBuffer(newW, newH);
-    if (FAILED(hr))
-    {
-        OutputDebugString(L"[ERROR] Пересоздание буфера глубины не удалось\n");
-        return;
-    }
-
-    hr = CreateHDRResources(newW, newH);
-    if (FAILED(hr))
-    {
-        OutputDebugString(L"[ERROR] Пересоздание HDR ресурсов не удалось\n");
-        return;
-    }
-
-    hr = CreateLuminanceChain(newW, newH);
-    if (FAILED(hr))
-    {
-        OutputDebugString(L"[ERROR] Пересоздание цепочки яркости не удалось\n");
-        return;
-    }
+    CreateBackBufferRTV();
+    CreateDepthBuffer(newW, newH);
+    CreateHDRResources(newW, newH);
+    CreateLuminanceChain(newW, newH);
 }

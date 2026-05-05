@@ -232,9 +232,18 @@ LRESULT CALLBACK WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_renderer->CycleLightBrightness(2);
                 break;
 
-            // Пробел — вкл/выкл автовращение куба
-            case VK_SPACE:
-                g_renderer->ToggleAutoRotate();
+            // 4, 5, 6, 7 — режим отображения (PBR / D / G / F)
+            case '4':
+                g_renderer->SetDisplayMode(0);
+                break;
+            case '5':
+                g_renderer->SetDisplayMode(1);
+                break;
+            case '6':
+                g_renderer->SetDisplayMode(2);
+                break;
+            case '7':
+                g_renderer->SetDisplayMode(3);
                 break;
             }
         }

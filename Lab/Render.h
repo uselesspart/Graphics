@@ -31,10 +31,12 @@ public:
     void RotateCamera(float deltaYaw, float deltaPitch);
     void OrbitAroundTarget(float dx, float dy);
     void ZoomCamera(float delta);
-    void ToggleAutoRotate();
 
     // Переключение яркости отдельного источника: 1 → 10 → 100 → 1
     void CycleLightBrightness(int lightIndex);
+
+    // Режим отображения: 0 = PBR, 1 = NDF (D), 2 = Geometry (G), 3 = Fresnel (F)
+    void SetDisplayMode(int mode);
 
 private:
     HRESULT InitDeviceAndSwapChain(HWND hWnd);
@@ -42,17 +44,18 @@ private:
     HRESULT CreateDepthBuffer(UINT width, UINT height);
     HRESULT CreateHDRResources(UINT width, UINT height);
     HRESULT CreateLuminanceChain(UINT width, UINT height);
+    HRESULT CreateEnvironmentCubemap();
+    HRESULT CreateRasterizerStates();
     HRESULT InitQuadResources();
     HRESULT InitPostProcessShaders();
     HRESULT InitGeometryBuffers();
     HRESULT CompileAndCreateShaders();
     void UpdateMatrices();
-    void DrawGeometry();
+    void DrawSky();
+    void DrawSphereGrid();
     void ComputeAverageLuminance();
     void ApplyToneMapping();
     void LabelD3DResources();
-
-    bool m_autoRotate;
 
     // Устройство D3D11
     ComPtr<ID3D11Device>              m_d3dDevice;
@@ -67,33 +70,39 @@ private:
     // Отладка
     ComPtr<ID3DUserDefinedAnnotation> m_debugAnnotation;
 
-    // Геометрия сцены (куб)
-    ComPtr<ID3D11Buffer> m_cubeVB;
-    ComPtr<ID3D11Buffer> m_cubeIB;
+    // Геометрия сферы
+    ComPtr<ID3D11Buffer> m_sphereVB;
+    ComPtr<ID3D11Buffer> m_sphereIB;
+    UINT m_sphereIndexCount;
 
-    // Шейдеры сцены
+    // Шейдеры сцены (PBR)
     ComPtr<ID3D11VertexShader> m_sceneVS;
     ComPtr<ID3D11PixelShader>  m_scenePS;
     ComPtr<ID3D11InputLayout>  m_sceneLayout;
+
+    // Шейдеры environment-сферы
+    ComPtr<ID3D11VertexShader> m_skyVS;
+    ComPtr<ID3D11PixelShader>  m_skyPS;
+
+    // Шейдеры пост-обработки
+    ComPtr<ID3D11VertexShader> m_postProcessVS;
+    ComPtr<ID3D11PixelShader>  m_lumCalcPS;
+    ComPtr<ID3D11PixelShader>  m_lumDownPS;
+    ComPtr<ID3D11PixelShader>  m_tonemapPS;
 
     // Константные буферы
     ComPtr<ID3D11Buffer> m_cbWorld;
     ComPtr<ID3D11Buffer> m_cbViewProj;
     ComPtr<ID3D11Buffer> m_cbLights;
+    ComPtr<ID3D11Buffer> m_cbMaterial;
+    ComPtr<ID3D11Buffer> m_cbTonemap;
 
-    // Камера (first-person)
-    XMFLOAT3 m_camPosition;
-    float    m_camYaw;
-    float    m_camPitch;
-    float    m_cubeAngle;
-
-    // Источники света
-    struct PointLight
+    struct CBTonemap
     {
-        XMFLOAT4 position;   // позиция (xyz, w=1)
-        XMFLOAT4 color;      // цвет (rgb) + яркость (a)
+        float exposure;
+        int   displayMode;
+        float pad[2];
     };
-    std::vector<PointLight> m_lights;
 
     // HDR render target
     ComPtr<ID3D11Texture2D>          m_hdrTex;
@@ -110,9 +119,11 @@ private:
         UINT height = 0;
     };
     std::vector<LuminanceLevel> m_lumChain;
-
-    // Staging-текстура для чтения яркости на CPU (1x1)
     ComPtr<ID3D11Texture2D> m_lumStaging;
+
+    // Environment cubemap
+    ComPtr<ID3D11Texture2D>          m_envCubeTex;
+    ComPtr<ID3D11ShaderResourceView> m_envCubeSRV;
 
     // Полноэкранный прямоугольник для пост-обработки
     struct QuadVertex
@@ -125,20 +136,35 @@ private:
     ComPtr<ID3D11VertexShader> m_quadVS;
     ComPtr<ID3D11InputLayout>  m_quadLayout;
 
-    // Шейдеры пост-обработки
-    ComPtr<ID3D11PixelShader>  m_lumCalcPS;
-    ComPtr<ID3D11PixelShader>  m_lumDownPS;
-    ComPtr<ID3D11PixelShader>  m_tonemapPS;
-
-    // Сэмплер и константный буфер для tone mapping
+    // Сэмплер
     ComPtr<ID3D11SamplerState> m_linearSampler;
-    ComPtr<ID3D11Buffer>       m_cbTonemap;
 
-    struct CBTonemap
+    // Растеризаторы
+    ComPtr<ID3D11RasterizerState> m_rsDefault;
+    ComPtr<ID3D11RasterizerState> m_rsFrontCull; // для sky sphere
+    ComPtr<ID3D11RasterizerState> m_rsNoCull;    // для полноэкранных пост-обработок
+
+    // Камера (first-person)
+    XMFLOAT3 m_camPosition;
+    float    m_camYaw;
+    float    m_camPitch;
+
+    // Источники света
+    struct PointLight
     {
-        float exposure;
-        float pad[3];
+        XMFLOAT4 position;
+        XMFLOAT4 color;
     };
+    std::vector<PointLight> m_lights;
+
+    // Настройки материала (общие для всей сетки)
+    XMFLOAT3 m_matAlbedo;
+    int      m_displayMode;
+
+    // Параметры сетки сфер
+    static const int GRID_SIZE = 5;
+    static constexpr float GRID_SPACING = 2.2f;
+    static constexpr float SPHERE_RADIUS = 0.85f;
 
     // Eye Adaptation (на CPU)
     float m_adaptedLuminance;
