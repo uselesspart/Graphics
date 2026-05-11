@@ -19,7 +19,8 @@ cbuffer MaterialParams : register(b3)
     float4 cameraPos;
 };
 
-TextureCube envMap : register(t0);
+TextureCube envMap        : register(t0);
+TextureCube irradianceMap : register(t1);
 SamplerState linearSampler : register(s0);
 
 static const float PI = 3.14159265f;
@@ -116,16 +117,16 @@ float4 main(PSIn input) : SV_Target0
         }
     }
 
-    // Очень упрощённый IBL-вклад от окружения
+    // IBL: diffuse — из свёрнутой irradiance map, specular — из mip-цепочки env cubemap по roughness
     float3 R = reflect(-V, N);
     float3 envRefl = envMap.SampleLevel(linearSampler, R, rough * 6.0f).rgb;
-    float3 envIrr  = envMap.SampleLevel(linearSampler, N, 6.0f).rgb;
+    float3 envIrr  = irradianceMap.SampleLevel(linearSampler, N, 0.0f).rgb;
 
     float3 F_amb = FresnelSchlick(NdotV, F0);
     float3 kS_amb = F_amb;
     float3 kD_amb = (1.0f - kS_amb) * (1.0f - metal);
 
-    float3 ambient = (kD_amb * envIrr * albedo.rgb + kS_amb * envRefl) * ambientColor.rgb;
+    float3 ambient = kD_amb * envIrr * albedo.rgb + kS_amb * envRefl;
 
     float3 color = Lo + ambient;
 

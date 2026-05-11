@@ -199,6 +199,14 @@
       <FileType>Document</FileType>
       <DestinationFolder>$(OutDir)</DestinationFolder>
     </CopyFileToFolders>
+    <CopyFileToFolders Include="EquirectToCubePS.ps">
+      <FileType>Document</FileType>
+      <DestinationFolder>$(OutDir)</DestinationFolder>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="IrradiancePS.ps">
+      <FileType>Document</FileType>
+      <DestinationFolder>$(OutDir)</DestinationFolder>
+    </CopyFileToFolders>
   </ItemGroup>
   <ItemGroup>
     <None Include="Lab1.sln" />
