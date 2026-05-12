@@ -3,6 +3,8 @@
 #include <d3dcompiler.h>
 #include <string>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <algorithm>
 #include <vector>
 
@@ -174,6 +176,153 @@ static XMFLOAT3 CubeFaceDir(int face, float u, float v)
     return XMFLOAT3(0, 0, 0);
 }
 
+// ===== Парсер Radiance .hdr (RGBE) =====
+// Поддерживает RLE и uncompressed scanline'ы, ориентацию -Y +X (наиболее частая).
+static bool LoadRadianceHDR(const char* path,
+                            std::vector<float>& outRGBA,  // R32G32B32A32_FLOAT
+                            int& outW, int& outH)
+{
+    FILE* fp = nullptr;
+    if (fopen_s(&fp, path, "rb") != 0 || !fp) return false;
+
+    auto readLine = [&](char* buf, int n) -> bool {
+        int i = 0;
+        int c;
+        while (i < n - 1 && (c = fgetc(fp)) != EOF)
+        {
+            buf[i++] = static_cast<char>(c);
+            if (c == '\n') break;
+        }
+        buf[i] = 0;
+        return i > 0;
+    };
+
+    char line[256];
+    if (!readLine(line, sizeof(line)) || strncmp(line, "#?", 2) != 0)
+    {
+        fclose(fp); return false;
+    }
+
+    // Пропускаем заголовки до пустой строки
+    while (readLine(line, sizeof(line)))
+    {
+        if (line[0] == '\n' || line[0] == 0) break;
+    }
+
+    // Размер: ожидаем "-Y <h> +X <w>"
+    if (!readLine(line, sizeof(line))) { fclose(fp); return false; }
+    int w = 0, h = 0;
+    bool flipY = false;
+    {
+        char a[8] = {}, b[8] = {};
+        int n = sscanf_s(line, "%7s %d %7s %d",
+                         a, (unsigned)_countof(a), &h,
+                         b, (unsigned)_countof(b), &w);
+        if (n != 4) { fclose(fp); return false; }
+        // -Y → сверху вниз (стандарт), +Y → снизу вверх
+        if (a[0] == '+' && a[1] == 'Y') flipY = true;
+    }
+
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) { fclose(fp); return false; }
+
+    outW = w; outH = h;
+    outRGBA.assign(static_cast<size_t>(w) * h * 4, 0.0f);
+
+    std::vector<unsigned char> scan(static_cast<size_t>(w) * 4);
+
+    auto decodeRGBEScanline = [&](int y) -> bool
+    {
+        if (w < 8 || w > 0x7fff)
+        {
+            // Uncompressed
+            if (fread(scan.data(), 1, scan.size(), fp) != scan.size()) return false;
+            return true;
+        }
+
+        unsigned char hdr[4];
+        if (fread(hdr, 1, 4, fp) != 4) return false;
+
+        bool newRLE = (hdr[0] == 2 && hdr[1] == 2 && (hdr[2] & 0x80) == 0);
+        int  hdrWidth = ((int)hdr[2] << 8) | hdr[3];
+
+        if (!newRLE || hdrWidth != w)
+        {
+            // Старый формат: первый пиксель уже прочитан
+            scan[0] = hdr[0]; scan[1] = hdr[1]; scan[2] = hdr[2]; scan[3] = hdr[3];
+            size_t rest = static_cast<size_t>(w - 1) * 4;
+            if (fread(scan.data() + 4, 1, rest, fp) != rest) return false;
+            return true;
+        }
+
+        // Новый RLE: каждый канал отдельно
+        for (int ch = 0; ch < 4; ++ch)
+        {
+            int x = 0;
+            while (x < w)
+            {
+                unsigned char c;
+                if (fread(&c, 1, 1, fp) != 1) return false;
+
+                if (c > 128)
+                {
+                    int run = c - 128;
+                    unsigned char val;
+                    if (fread(&val, 1, 1, fp) != 1) return false;
+                    if (x + run > w) return false;
+                    for (int i = 0; i < run; ++i)
+                        scan[(static_cast<size_t>(x + i)) * 4 + ch] = val;
+                    x += run;
+                }
+                else
+                {
+                    int run = c;
+                    if (run == 0 || x + run > w) return false;
+                    for (int i = 0; i < run; ++i)
+                    {
+                        unsigned char v;
+                        if (fread(&v, 1, 1, fp) != 1) return false;
+                        scan[(static_cast<size_t>(x + i)) * 4 + ch] = v;
+                    }
+                    x += run;
+                }
+            }
+        }
+        return true;
+    };
+
+    for (int y = 0; y < h; ++y)
+    {
+        if (!decodeRGBEScanline(y)) { fclose(fp); return false; }
+
+        int dstY = flipY ? (h - 1 - y) : y;
+        float* row = outRGBA.data() + static_cast<size_t>(dstY) * w * 4;
+
+        for (int x = 0; x < w; ++x)
+        {
+            unsigned char r = scan[x * 4 + 0];
+            unsigned char g = scan[x * 4 + 1];
+            unsigned char b = scan[x * 4 + 2];
+            unsigned char e = scan[x * 4 + 3];
+
+            float scale = (e == 0) ? 0.0f : ldexpf(1.0f, static_cast<int>(e) - 128 - 8);
+            row[x * 4 + 0] = r * scale;
+            row[x * 4 + 1] = g * scale;
+            row[x * 4 + 2] = b * scale;
+            row[x * 4 + 3] = 1.0f;
+        }
+    }
+
+    fclose(fp);
+    return true;
+}
+
+// CB структура для baking-проходов
+struct CBFaceParams
+{
+    int faceIndex;
+    int pad[3];
+};
+
 Render::Render()
     : m_camPosition(0.0f, 0.0f, -14.0f)
     , m_camYaw(0.0f)
@@ -290,6 +439,14 @@ HRESULT Render::Initialize(HWND hWnd)
         return hr;
     }
 
+    // Rasterizer states нужны раньше environment cubemap'а (baking-проходы используют m_rsNoCull)
+    hr = CreateRasterizerStates();
+    if (FAILED(hr))
+    {
+        OutputDebugString(L"[ERROR] Не удалось создать rasterizer states\n");
+        return hr;
+    }
+
     hr = CreateEnvironmentCubemap();
     if (FAILED(hr))
     {
@@ -297,10 +454,10 @@ HRESULT Render::Initialize(HWND hWnd)
         return hr;
     }
 
-    hr = CreateRasterizerStates();
+    hr = CreateIrradianceMap();
     if (FAILED(hr))
     {
-        OutputDebugString(L"[ERROR] Не удалось создать rasterizer states\n");
+        OutputDebugString(L"[ERROR] Не удалось создать irradiance map\n");
         return hr;
     }
 
@@ -324,6 +481,11 @@ void Render::Shutdown()
     m_lumStaging.Reset();
     m_envCubeTex.Reset();
     m_envCubeSRV.Reset();
+    m_irradianceTex.Reset();
+    m_irradianceSRV.Reset();
+    m_equirectToCubePS.Reset();
+    m_irradiancePS.Reset();
+    m_cbFace.Reset();
     m_quadVB.Reset();
     m_quadIB.Reset();
     m_quadVS.Reset();
@@ -576,38 +738,100 @@ HRESULT Render::CreateLuminanceChain(UINT width, UINT height)
     return m_d3dDevice->CreateTexture2D(&stagingDesc, nullptr, &m_lumStaging);
 }
 
-// ========== Environment cubemap ==========
+// ========== Environment cubemap (HDR) ==========
 
 HRESULT Render::CreateEnvironmentCubemap()
 {
-    const UINT size = 256;
-
+    // Cubemap в HDR-формате с мип-цепочкой (для specular IBL по roughness)
     D3D11_TEXTURE2D_DESC desc = {};
-    desc.Width = size;
-    desc.Height = size;
-    desc.MipLevels = 0;
+    desc.Width  = ENV_CUBE_SIZE;
+    desc.Height = ENV_CUBE_SIZE;
+    desc.MipLevels = 0;            // авто-кол-во мипов
     desc.ArraySize = 6;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    desc.Format    = DXGI_FORMAT_R16G16B16A16_FLOAT;
     desc.SampleDesc.Count = 1;
-    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.Usage     = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
     desc.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE | D3D11_RESOURCE_MISC_GENERATE_MIPS;
 
     HRESULT hr = m_d3dDevice->CreateTexture2D(&desc, nullptr, &m_envCubeTex);
     if (FAILED(hr)) return hr;
 
-    // Получаем фактическое число мипов
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+    srvDesc.Format = desc.Format;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    srvDesc.TextureCube.MostDetailedMip = 0;
+    srvDesc.TextureCube.MipLevels = static_cast<UINT>(-1);
+
+    hr = m_d3dDevice->CreateShaderResourceView(m_envCubeTex.Get(), &srvDesc, &m_envCubeSRV);
+    if (FAILED(hr)) return hr;
+
+    // CB для baking-проходов (передача face index)
+    if (!m_cbFace)
+    {
+        D3D11_BUFFER_DESC cbDesc = {};
+        cbDesc.ByteWidth = sizeof(CBFaceParams);
+        cbDesc.Usage = D3D11_USAGE_DYNAMIC;
+        cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        hr = m_d3dDevice->CreateBuffer(&cbDesc, nullptr, &m_cbFace);
+        if (FAILED(hr)) return hr;
+    }
+
+    // Пытаемся загрузить HDRI; если не получилось — fallback на процедурное окружение.
+    ComPtr<ID3D11ShaderResourceView> equirectSRV;
+    if (LoadHDRIEquirect("environment.hdr", equirectSRV))
+    {
+        OutputDebugString(L"[INFO] Загружен HDRI 'environment.hdr', выполняется конвертация в cubemap...\n");
+        hr = BakeEquirectToCubemap(equirectSRV.Get());
+        if (FAILED(hr))
+        {
+            OutputDebugString(L"[WARN] BakeEquirectToCubemap не удалось, используем процедурное окружение\n");
+            hr = FillCubemapProcedural();
+        }
+    }
+    else
+    {
+        OutputDebugString(L"[INFO] 'environment.hdr' не найден — используется процедурное окружение\n");
+        hr = FillCubemapProcedural();
+    }
+    if (FAILED(hr)) return hr;
+
+    // Строим мип-цепочку для specular IBL по roughness
+    m_deviceCtx->GenerateMips(m_envCubeSRV.Get());
+
+    return S_OK;
+}
+
+// Заполнение cubemap процедурной "небесной" функцией (формат R16G16B16A16_FLOAT)
+HRESULT Render::FillCubemapProcedural()
+{
+    const UINT size = ENV_CUBE_SIZE;
     D3D11_TEXTURE2D_DESC actualDesc;
     m_envCubeTex->GetDesc(&actualDesc);
-    UINT mipCount = actualDesc.MipLevels;
 
-    // Заполняем каждую грань процедурным градиентом
-    std::vector<UINT> pixels(size * size);
-    for (int face = 0; face < 6; face++)
+    std::vector<uint16_t> pixels(size * size * 4); // half-float 4 канала
+
+    auto floatToHalf = [](float f) -> uint16_t {
+        union { float f; uint32_t u; } v; v.f = f;
+        uint32_t b = v.u + 0x00001000u;
+        uint32_t e = (b & 0x7F800000u) >> 23;
+        uint32_t m =  b & 0x007FFFFFu;
+        uint16_t s = static_cast<uint16_t>((b & 0x80000000u) >> 16);
+        if (e < 113)                 return s;
+        if (e < 142) {
+            uint16_t out = s | static_cast<uint16_t>(((e - 112) << 10) | (m >> 13));
+            return out;
+        }
+        if (e < 255) return s | 0x7C00; // overflow → inf
+        return s | 0x7C00 | static_cast<uint16_t>(m >> 13);
+    };
+
+    for (int face = 0; face < 6; ++face)
     {
-        for (UINT y = 0; y < size; y++)
+        for (UINT y = 0; y < size; ++y)
         {
-            for (UINT x = 0; x < size; x++)
+            for (UINT x = 0; x < size; ++x)
             {
                 float u = (2.0f * (static_cast<float>(x) + 0.5f) / static_cast<float>(size)) - 1.0f;
                 float v = (2.0f * (static_cast<float>(y) + 0.5f) / static_cast<float>(size)) - 1.0f;
@@ -617,27 +841,223 @@ HRESULT Render::CreateEnvironmentCubemap()
                 dir.x /= len; dir.y /= len; dir.z /= len;
 
                 XMFLOAT3 col = EvaluateSky(dir);
-                pixels[y * size + x] = PackRGBA8(col);
+                size_t idx = (static_cast<size_t>(y) * size + x) * 4;
+                pixels[idx + 0] = floatToHalf(col.x);
+                pixels[idx + 1] = floatToHalf(col.y);
+                pixels[idx + 2] = floatToHalf(col.z);
+                pixels[idx + 3] = floatToHalf(1.0f);
             }
         }
 
-        UINT sub = D3D11CalcSubresource(0, face, mipCount);
+        UINT sub = D3D11CalcSubresource(0, face, actualDesc.MipLevels);
         m_deviceCtx->UpdateSubresource(m_envCubeTex.Get(), sub, nullptr,
-                                       pixels.data(), size * 4, 0);
+                                       pixels.data(), size * 4 * sizeof(uint16_t), 0);
+    }
+    return S_OK;
+}
+
+// Загрузка equirectangular HDRI из .hdr → R32G32B32A32_FLOAT текстура + SRV.
+bool Render::LoadHDRIEquirect(const char* path, ComPtr<ID3D11ShaderResourceView>& outSRV)
+{
+    std::vector<float> pixels;
+    int w = 0, h = 0;
+    if (!LoadRadianceHDR(path, pixels, w, h))
+        return false;
+
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width  = static_cast<UINT>(w);
+    td.Height = static_cast<UINT>(h);
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.Usage     = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA init = {};
+    init.pSysMem = pixels.data();
+    init.SysMemPitch = static_cast<UINT>(w * 4 * sizeof(float));
+
+    ComPtr<ID3D11Texture2D> tex;
+    HRESULT hr = m_d3dDevice->CreateTexture2D(&td, &init, &tex);
+    if (FAILED(hr)) return false;
+
+    hr = m_d3dDevice->CreateShaderResourceView(tex.Get(), nullptr, &outSRV);
+    return SUCCEEDED(hr);
+}
+
+// Рендер equirectangular SRV в 6 граней environment cubemap (мип 0).
+HRESULT Render::BakeEquirectToCubemap(ID3D11ShaderResourceView* equirectSRV)
+{
+    if (!m_equirectToCubePS) return E_FAIL;
+
+    if (m_debugAnnotation) m_debugAnnotation->BeginEvent(L"Bake Equirect->Cube");
+
+    // Сохраняем текущие RT
+    ComPtr<ID3D11RenderTargetView> prevRTV;
+    ComPtr<ID3D11DepthStencilView> prevDSV;
+    m_deviceCtx->OMGetRenderTargets(1, &prevRTV, &prevDSV);
+
+    D3D11_VIEWPORT savedVP = {};
+    UINT numVP = 1;
+    m_deviceCtx->RSGetViewports(&numVP, &savedVP);
+
+    // Состояния пайплайна
+    m_deviceCtx->RSSetState(m_rsNoCull.Get());
+    m_deviceCtx->VSSetShader(m_quadVS.Get(), nullptr, 0);
+    m_deviceCtx->PSSetShader(m_equirectToCubePS.Get(), nullptr, 0);
+    m_deviceCtx->PSSetShaderResources(0, 1, &equirectSRV);
+    m_deviceCtx->PSSetSamplers(0, 1, m_linearSampler.GetAddressOf());
+    m_deviceCtx->PSSetConstantBuffers(0, 1, m_cbFace.GetAddressOf());
+
+    UINT stride = sizeof(QuadVertex);
+    UINT offset = 0;
+    m_deviceCtx->IASetVertexBuffers(0, 1, m_quadVB.GetAddressOf(), &stride, &offset);
+    m_deviceCtx->IASetIndexBuffer(m_quadIB.Get(), DXGI_FORMAT_R16_UINT, 0);
+    m_deviceCtx->IASetInputLayout(m_quadLayout.Get());
+    m_deviceCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    D3D11_VIEWPORT vp = {};
+    vp.Width  = static_cast<float>(ENV_CUBE_SIZE);
+    vp.Height = static_cast<float>(ENV_CUBE_SIZE);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    m_deviceCtx->RSSetViewports(1, &vp);
+
+    D3D11_TEXTURE2D_DESC envDesc;
+    m_envCubeTex->GetDesc(&envDesc);
+
+    for (int face = 0; face < 6; ++face)
+    {
+        D3D11_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+        rtvDesc.Format = envDesc.Format;
+        rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+        rtvDesc.Texture2DArray.MipSlice = 0;
+        rtvDesc.Texture2DArray.FirstArraySlice = face;
+        rtvDesc.Texture2DArray.ArraySize = 1;
+
+        ComPtr<ID3D11RenderTargetView> faceRTV;
+        HRESULT hr = m_d3dDevice->CreateRenderTargetView(m_envCubeTex.Get(), &rtvDesc, &faceRTV);
+        if (FAILED(hr)) { if (m_debugAnnotation) m_debugAnnotation->EndEvent(); return hr; }
+
+        // Обновляем face index
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        if (SUCCEEDED(m_deviceCtx->Map(m_cbFace.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+        {
+            CBFaceParams* cb = static_cast<CBFaceParams*>(mapped.pData);
+            cb->faceIndex = face;
+            cb->pad[0] = cb->pad[1] = cb->pad[2] = 0;
+            m_deviceCtx->Unmap(m_cbFace.Get(), 0);
+        }
+
+        m_deviceCtx->OMSetRenderTargets(1, faceRTV.GetAddressOf(), nullptr);
+        m_deviceCtx->DrawIndexed(6, 0, 0);
     }
 
-    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-    srvDesc.Format = actualDesc.Format;
-    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
-    srvDesc.TextureCube.MostDetailedMip = 0;
-    srvDesc.TextureCube.MipLevels = static_cast<UINT>(-1);
+    // Снимаем SRV/RTV, чтобы не было конфликтов при последующем GenerateMips
+    ID3D11ShaderResourceView* nullSRV = nullptr;
+    m_deviceCtx->PSSetShaderResources(0, 1, &nullSRV);
+    m_deviceCtx->OMSetRenderTargets(1, prevRTV.GetAddressOf(), prevDSV.Get());
+    m_deviceCtx->RSSetViewports(1, &savedVP);
+    m_deviceCtx->RSSetState(m_rsDefault.Get());
 
-    hr = m_d3dDevice->CreateShaderResourceView(m_envCubeTex.Get(), &srvDesc, &m_envCubeSRV);
+    if (m_debugAnnotation) m_debugAnnotation->EndEvent();
+    return S_OK;
+}
+
+// ========== Irradiance map ==========
+
+HRESULT Render::CreateIrradianceMap()
+{
+    if (!m_irradiancePS) return E_FAIL;
+    if (!m_envCubeSRV)   return E_FAIL;
+
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width  = IRRADIANCE_CUBE_SIZE;
+    desc.Height = IRRADIANCE_CUBE_SIZE;
+    desc.MipLevels = 1;
+    desc.ArraySize = 6;
+    desc.Format    = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    desc.SampleDesc.Count = 1;
+    desc.Usage     = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+
+    HRESULT hr = m_d3dDevice->CreateTexture2D(&desc, nullptr, &m_irradianceTex);
     if (FAILED(hr)) return hr;
 
-    // Автоматически построим мип-цепочку (понадобится для выборки по roughness)
-    m_deviceCtx->GenerateMips(m_envCubeSRV.Get());
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+    srvDesc.Format = desc.Format;
+    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    srvDesc.TextureCube.MostDetailedMip = 0;
+    srvDesc.TextureCube.MipLevels = 1;
+    hr = m_d3dDevice->CreateShaderResourceView(m_irradianceTex.Get(), &srvDesc, &m_irradianceSRV);
+    if (FAILED(hr)) return hr;
 
+    if (m_debugAnnotation) m_debugAnnotation->BeginEvent(L"Bake Irradiance");
+
+    ComPtr<ID3D11RenderTargetView> prevRTV;
+    ComPtr<ID3D11DepthStencilView> prevDSV;
+    m_deviceCtx->OMGetRenderTargets(1, &prevRTV, &prevDSV);
+
+    D3D11_VIEWPORT savedVP = {};
+    UINT numVP = 1;
+    m_deviceCtx->RSGetViewports(&numVP, &savedVP);
+
+    m_deviceCtx->RSSetState(m_rsNoCull.Get());
+    m_deviceCtx->VSSetShader(m_quadVS.Get(), nullptr, 0);
+    m_deviceCtx->PSSetShader(m_irradiancePS.Get(), nullptr, 0);
+    m_deviceCtx->PSSetShaderResources(0, 1, m_envCubeSRV.GetAddressOf());
+    m_deviceCtx->PSSetSamplers(0, 1, m_linearSampler.GetAddressOf());
+    m_deviceCtx->PSSetConstantBuffers(0, 1, m_cbFace.GetAddressOf());
+
+    UINT stride = sizeof(QuadVertex);
+    UINT offset = 0;
+    m_deviceCtx->IASetVertexBuffers(0, 1, m_quadVB.GetAddressOf(), &stride, &offset);
+    m_deviceCtx->IASetIndexBuffer(m_quadIB.Get(), DXGI_FORMAT_R16_UINT, 0);
+    m_deviceCtx->IASetInputLayout(m_quadLayout.Get());
+    m_deviceCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    D3D11_VIEWPORT vp = {};
+    vp.Width  = static_cast<float>(IRRADIANCE_CUBE_SIZE);
+    vp.Height = static_cast<float>(IRRADIANCE_CUBE_SIZE);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    m_deviceCtx->RSSetViewports(1, &vp);
+
+    for (int face = 0; face < 6; ++face)
+    {
+        D3D11_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+        rtvDesc.Format = desc.Format;
+        rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+        rtvDesc.Texture2DArray.MipSlice = 0;
+        rtvDesc.Texture2DArray.FirstArraySlice = face;
+        rtvDesc.Texture2DArray.ArraySize = 1;
+
+        ComPtr<ID3D11RenderTargetView> faceRTV;
+        hr = m_d3dDevice->CreateRenderTargetView(m_irradianceTex.Get(), &rtvDesc, &faceRTV);
+        if (FAILED(hr)) { if (m_debugAnnotation) m_debugAnnotation->EndEvent(); return hr; }
+
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        if (SUCCEEDED(m_deviceCtx->Map(m_cbFace.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+        {
+            CBFaceParams* cb = static_cast<CBFaceParams*>(mapped.pData);
+            cb->faceIndex = face;
+            cb->pad[0] = cb->pad[1] = cb->pad[2] = 0;
+            m_deviceCtx->Unmap(m_cbFace.Get(), 0);
+        }
+
+        m_deviceCtx->OMSetRenderTargets(1, faceRTV.GetAddressOf(), nullptr);
+        m_deviceCtx->DrawIndexed(6, 0, 0);
+    }
+
+    ID3D11ShaderResourceView* nullSRV = nullptr;
+    m_deviceCtx->PSSetShaderResources(0, 1, &nullSRV);
+    m_deviceCtx->OMSetRenderTargets(1, prevRTV.GetAddressOf(), prevDSV.Get());
+    m_deviceCtx->RSSetViewports(1, &savedVP);
+    m_deviceCtx->RSSetState(m_rsDefault.Get());
+
+    if (m_debugAnnotation) m_debugAnnotation->EndEvent();
     return S_OK;
 }
 
@@ -747,6 +1167,20 @@ HRESULT Render::InitPostProcessShaders()
         "main", "ps_5_0", shaderFlags, 0, &psCode, &compileErrors);
     if (FAILED(hr)) { if (compileErrors) OutputDebugStringA(static_cast<const char*>(compileErrors->GetBufferPointer())); return hr; }
     hr = m_d3dDevice->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &m_tonemapPS);
+    if (FAILED(hr)) return hr;
+
+    // Equirectangular HDR → cubemap face
+    hr = D3DCompileFromFile(L"EquirectToCubePS.ps", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        "main", "ps_5_0", shaderFlags, 0, &psCode, &compileErrors);
+    if (FAILED(hr)) { if (compileErrors) OutputDebugStringA(static_cast<const char*>(compileErrors->GetBufferPointer())); return hr; }
+    hr = m_d3dDevice->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &m_equirectToCubePS);
+    if (FAILED(hr)) return hr;
+
+    // Свёртка cubemap → irradiance
+    hr = D3DCompileFromFile(L"IrradiancePS.ps", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        "main", "ps_5_0", shaderFlags, 0, &psCode, &compileErrors);
+    if (FAILED(hr)) { if (compileErrors) OutputDebugStringA(static_cast<const char*>(compileErrors->GetBufferPointer())); return hr; }
+    hr = m_d3dDevice->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &m_irradiancePS);
     if (FAILED(hr)) return hr;
 
     D3D11_SAMPLER_DESC sampDesc = {};
@@ -960,7 +1394,8 @@ void Render::RenderFrame()
     m_deviceCtx->VSSetConstantBuffers(1, 1, m_cbViewProj.GetAddressOf());
     m_deviceCtx->PSSetConstantBuffers(2, 1, m_cbLights.GetAddressOf());
     m_deviceCtx->PSSetConstantBuffers(3, 1, m_cbMaterial.GetAddressOf());
-    m_deviceCtx->PSSetShaderResources(0, 1, m_envCubeSRV.GetAddressOf());
+    ID3D11ShaderResourceView* cubeSRVs[2] = { m_envCubeSRV.Get(), m_irradianceSRV.Get() };
+    m_deviceCtx->PSSetShaderResources(0, 2, cubeSRVs);
     m_deviceCtx->PSSetSamplers(0, 1, m_linearSampler.GetAddressOf());
 
     // Установка VB/IB/layout для сферы
@@ -1071,10 +1506,6 @@ void Render::RenderFrame()
 
 void Render::DrawSky()
 {
-    // В режимах визуализации D/G/F окружение не отрисовываем, чтобы не мешало анализу
-    if (m_displayMode != 0)
-        return;
-
     if (m_debugAnnotation) m_debugAnnotation->BeginEvent(L"Sky");
 
     // World: сфера увеличена и следует за камерой

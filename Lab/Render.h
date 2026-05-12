@@ -45,6 +45,10 @@ private:
     HRESULT CreateHDRResources(UINT width, UINT height);
     HRESULT CreateLuminanceChain(UINT width, UINT height);
     HRESULT CreateEnvironmentCubemap();
+    HRESULT CreateIrradianceMap();
+    bool    LoadHDRIEquirect(const char* path, ComPtr<ID3D11ShaderResourceView>& outSRV);
+    HRESULT BakeEquirectToCubemap(ID3D11ShaderResourceView* equirectSRV);
+    HRESULT FillCubemapProcedural();
     HRESULT CreateRasterizerStates();
     HRESULT InitQuadResources();
     HRESULT InitPostProcessShaders();
@@ -121,9 +125,21 @@ private:
     std::vector<LuminanceLevel> m_lumChain;
     ComPtr<ID3D11Texture2D> m_lumStaging;
 
-    // Environment cubemap
+    // Environment cubemap (HDR)
     ComPtr<ID3D11Texture2D>          m_envCubeTex;
     ComPtr<ID3D11ShaderResourceView> m_envCubeSRV;
+
+    // Irradiance cubemap (свёртка environment по полусфере)
+    ComPtr<ID3D11Texture2D>          m_irradianceTex;
+    ComPtr<ID3D11ShaderResourceView> m_irradianceSRV;
+
+    // Шейдеры baking-проходов (equirect→cube и cube→irradiance)
+    ComPtr<ID3D11PixelShader>        m_equirectToCubePS;
+    ComPtr<ID3D11PixelShader>        m_irradiancePS;
+    ComPtr<ID3D11Buffer>             m_cbFace;
+
+    static const UINT ENV_CUBE_SIZE       = 512;
+    static const UINT IRRADIANCE_CUBE_SIZE = 32;
 
     // Полноэкранный прямоугольник для пост-обработки
     struct QuadVertex
