@@ -1,0 +1,54 @@
+// Сэмплируем equirectangular HDR-текстуру и пишем в одну грань cubemap.
+// Грань выбирается через константный буфер.
+
+Texture2D    equirectMap   : register(t0);
+SamplerState linearSampler : register(s0);
+
+cbuffer FaceParams : register(b0)
+{
+    int  faceIndex;
+    int3 pad;
+};
+
+struct PSIn
+{
+    float4 position : SV_Position;
+    float2 uv       : TEXCOORD0;
+};
+
+static const float PI   = 3.14159265f;
+static const float INV_2PI = 0.15915494f;
+static const float INV_PI  = 0.31830988f;
+
+float3 FaceUVToDir(int face, float u, float v)
+{
+    // u,v ∈ [-1,1] (top-left = (-1,-1))
+    if (face == 0) return float3( 1.0f,   -v,   -u); // +X
+    if (face == 1) return float3(-1.0f,   -v,    u); // -X
+    if (face == 2) return float3(   u,  1.0f,    v); // +Y
+    if (face == 3) return float3(   u, -1.0f,   -v); // -Y
+    if (face == 4) return float3(   u,    -v, 1.0f); // +Z
+    return                  float3(  -u,    -v,-1.0f);// -Z
+}
+
+float2 DirToEquirectUV(float3 dir)
+{
+    // atan2(z,x): азимут, asin(y): полярный угол
+    float phi   = atan2(dir.z, dir.x);
+    float theta = asin(clamp(dir.y, -1.0f, 1.0f));
+    float u = phi   * INV_2PI + 0.5f;
+    float v = 0.5f - theta * INV_PI;
+    return float2(u, v);
+}
+
+float4 main(PSIn input) : SV_Target0
+{
+    float u = 2.0f * input.uv.x - 1.0f;
+    float v = 2.0f * input.uv.y - 1.0f;
+
+    float3 dir = normalize(FaceUVToDir(faceIndex, u, v));
+    float2 eqUV = DirToEquirectUV(dir);
+
+    float3 color = equirectMap.SampleLevel(linearSampler, eqUV, 0).rgb;
+    return float4(color, 1.0f);
+}
