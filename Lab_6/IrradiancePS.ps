@@ -1,0 +1,72 @@
+// Свёртка environment cubemap → irradiance cubemap.
+// Для каждого пикселя цели (= направление нормали N) интегрируем по полусфере.
+
+TextureCube  envMap        : register(t0);
+SamplerState linearSampler : register(s0);
+
+cbuffer FaceParams : register(b0)
+{
+    int  faceIndex;
+    int3 pad;
+};
+
+struct PSIn
+{
+    float4 position : SV_Position;
+    float2 uv       : TEXCOORD0;
+};
+
+static const float PI = 3.14159265f;
+
+float3 FaceUVToDir(int face, float u, float v)
+{
+    if (face == 0) return float3( 1.0f,   -v,   -u);
+    if (face == 1) return float3(-1.0f,   -v,    u);
+    if (face == 2) return float3(   u,  1.0f,    v);
+    if (face == 3) return float3(   u, -1.0f,   -v);
+    if (face == 4) return float3(   u,    -v, 1.0f);
+    return                  float3(  -u,    -v,-1.0f);
+}
+
+float4 main(PSIn input) : SV_Target0
+{
+    float u = 2.0f * input.uv.x - 1.0f;
+    float v = 2.0f * input.uv.y - 1.0f;
+
+    float3 N = normalize(FaceUVToDir(faceIndex, u, v));
+
+    // Локальный ортонормированный базис вокруг N
+    float3 upRef = abs(N.y) < 0.999f ? float3(0,1,0) : float3(0,0,1);
+    float3 right = normalize(cross(upRef, N));
+    float3 up    = cross(N, right);
+
+    float3 irradiance = 0.0f;
+    float  samples    = 0.0f;
+
+    const float dPhi   = 0.025f;
+    const float dTheta = 0.025f;
+
+    [loop]
+    for (float phi = 0.0f; phi < 2.0f * PI; phi += dPhi)
+    {
+        float cp = cos(phi);
+        float sp = sin(phi);
+        [loop]
+        for (float theta = 0.0f; theta < 0.5f * PI; theta += dTheta)
+        {
+            float ct = cos(theta);
+            float st = sin(theta);
+
+            // Вектор выборки в касательном пространстве и обратно в мировое
+            float3 tangentSample = float3(st * cp, st * sp, ct);
+            float3 dir = tangentSample.x * right + tangentSample.y * up + tangentSample.z * N;
+
+            // sin(theta) — якобиан, cos(theta) — Lambert
+            irradiance += envMap.SampleLevel(linearSampler, dir, 0).rgb * ct * st;
+            samples    += 1.0f;
+        }
+    }
+
+    irradiance = PI * irradiance / samples;
+    return float4(irradiance, 1.0f);
+}

@@ -1,0 +1,157 @@
+cbuffer LightBuffer : register(b2)
+{
+    int4   numLights;
+    float4 lightPos[10];
+    float4 lightColor[10];
+    float4 ambientColor;
+};
+
+cbuffer GltfMaterial : register(b3)
+{
+    float4 baseColorFactor;
+    float  metallicFactor;
+    float  roughnessFactor;
+    int    hasBaseColorTex;
+    int    hasMRTex;
+    float4 cameraPos;
+    int    displayMode;
+    int    iblEnable;
+    int    pad0;
+    int    pad1;
+};
+
+Texture2D    baseColorTex      : register(t0);
+Texture2D    metalRoughTex     : register(t1);
+TextureCube  irradianceMap     : register(t2);
+TextureCube  prefilteredEnvMap : register(t3);
+Texture2D    brdfLUT           : register(t4);
+SamplerState linearSampler     : register(s0);
+
+static const float PI = 3.14159265f;
+static const float MAX_REFLECTION_LOD = 4.0f;
+
+float NormalDistrGGX(float NdotH, float rough)
+{
+    float a  = rough * rough;
+    float a2 = a * a;
+    float d  = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+    return a2 / max(PI * d * d, 1e-7f);
+}
+
+float GeometrySchlickGGX(float NdotX, float rough)
+{
+    float r = rough + 1.0f;
+    float k = (r * r) / 8.0f;
+    return NdotX / max(NdotX * (1.0f - k) + k, 1e-7f);
+}
+
+float GeometrySmith(float NdotV, float NdotL, float rough)
+{
+    return GeometrySchlickGGX(NdotV, rough) * GeometrySchlickGGX(NdotL, rough);
+}
+
+float3 FresnelSchlick(float cosTheta, float3 F0)
+{
+    float t = clamp(1.0f - cosTheta, 0.0f, 1.0f);
+    float t5 = t * t * t * t * t;
+    return F0 + (1.0f - F0) * t5;
+}
+
+float3 FresnelSchlickRoughness(float cosTheta, float3 F0, float rough)
+{
+    float t = clamp(1.0f - cosTheta, 0.0f, 1.0f);
+    float t5 = t * t * t * t * t;
+    float3 Fr = max(float3(1.0f - rough, 1.0f - rough, 1.0f - rough), F0);
+    return F0 + (Fr - F0) * t5;
+}
+
+struct PSIn
+{
+    float4 position : SV_Position;
+    float4 worldPos : TEXCOORD0;
+    float3 normal   : TEXCOORD1;
+    float2 texCoord : TEXCOORD2;
+};
+
+float4 main(PSIn input) : SV_Target0
+{
+    float3 albedoRGB = baseColorFactor.rgb;
+    if (hasBaseColorTex != 0)
+        albedoRGB *= baseColorTex.Sample(linearSampler, input.texCoord).rgb;
+
+    float metal = metallicFactor;
+    float rough = roughnessFactor;
+    if (hasMRTex != 0)
+    {
+        float4 mr = metalRoughTex.Sample(linearSampler, input.texCoord);
+        rough *= mr.g;
+        metal *= mr.b;
+    }
+    rough = clamp(rough, 0.04f, 1.0f);
+    metal = clamp(metal, 0.0f, 1.0f);
+
+    float3 N = normalize(input.normal);
+    float3 V = normalize(cameraPos.xyz - input.worldPos.xyz);
+    float  NdotV = clamp(dot(N, V), 0.0f, 1.0f);
+
+    float3 F0 = lerp(float3(0.04f, 0.04f, 0.04f), albedoRGB, metal);
+
+    float3 Lo = 0.0f;
+    float  vizD = 0.0f;
+    float  vizG = 0.0f;
+    float3 vizF = 0.0f;
+
+    for (int i = 0; i < numLights.x; i++)
+    {
+        float3 Lvec = lightPos[i].xyz - input.worldPos.xyz;
+        float  dist = length(Lvec);
+        float3 L = Lvec / max(dist, 1e-4f);
+        float3 H = normalize(V + L);
+
+        float NdotL = clamp(dot(N, L), 0.0f, 1.0f);
+        float NdotH = clamp(dot(N, H), 0.0f, 1.0f);
+        float HdotV = clamp(dot(H, V), 0.0f, 1.0f);
+
+        float  atten   = 1.0f / max(dist * dist, 1e-4f);
+        float3 radiance = lightColor[i].rgb * lightColor[i].a * atten;
+
+        float  D = NormalDistrGGX(NdotH, rough);
+        float  G = GeometrySmith(NdotV, NdotL, rough);
+        float3 F = FresnelSchlick(HdotV, F0);
+
+        float3 spec = (D * G * F) / max(4.0f * NdotV * NdotL, 1e-4f);
+
+        float3 kS = F;
+        float3 kD = (1.0f - kS) * (1.0f - metal);
+        float3 diffuse = kD * albedoRGB / PI;
+
+        Lo += (diffuse + spec) * radiance * NdotL;
+
+        if (i == 0)
+        {
+            vizD = D * NdotL;
+            vizG = G * NdotL;
+            vizF = F * NdotL;
+        }
+    }
+
+    float3 R       = reflect(-V, N);
+    float3 envIrr  = irradianceMap.SampleLevel(linearSampler, N, 0.0f).rgb;
+    float3 envSpec = prefilteredEnvMap.SampleLevel(linearSampler, R, rough * MAX_REFLECTION_LOD).rgb;
+    float2 envBRDF = brdfLUT.SampleLevel(linearSampler, float2(NdotV, rough), 0.0f).rg;
+
+    float3 F_amb   = FresnelSchlickRoughness(NdotV, F0, rough);
+    float3 kD_amb  = (1.0f - F_amb) * (1.0f - metal);
+
+    float3 diffuseIBL  = kD_amb * envIrr * albedoRGB;
+    float3 specularIBL = envSpec * (F_amb * envBRDF.x + envBRDF.y);
+    float3 ambient     = (iblEnable != 0) ? (diffuseIBL + specularIBL) : 0.0f;
+
+    float3 color = Lo + ambient;
+
+    if (displayMode == 1)      color = saturate(vizD).xxx;
+    else if (displayMode == 2) color = vizG.xxx;
+    else if (displayMode == 3) color = vizF;
+
+    return float4(color, 1.0f);
+}

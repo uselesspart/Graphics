@@ -1,0 +1,119 @@
+// Сборка mip-уровня prefiltered environment cubemap для specular IBL (split-sum).
+// Для каждого направления N=R=V интегрируем env map с GGX-весом по roughness
+// через importance sampling (Hammersley).
+
+TextureCube  envMap        : register(t0);
+SamplerState linearSampler : register(s0);
+
+cbuffer PrefilterParams : register(b0)
+{
+    int   faceIndex;
+    float roughness;
+    float sourceMipCount;
+    float pad0;
+};
+
+struct PSIn
+{
+    float4 position : SV_Position;
+    float2 uv       : TEXCOORD0;
+};
+
+static const float PI = 3.14159265f;
+static const uint  SAMPLE_COUNT = 1024u;
+
+float3 FaceUVToDir(int face, float u, float v)
+{
+    if (face == 0) return float3( 1.0f,   -v,   -u);
+    if (face == 1) return float3(-1.0f,   -v,    u);
+    if (face == 2) return float3(   u,  1.0f,    v);
+    if (face == 3) return float3(   u, -1.0f,   -v);
+    if (face == 4) return float3(   u,    -v, 1.0f);
+    return                  float3(  -u,    -v,-1.0f);
+}
+
+// Низкодискрепансная последовательность Хэммерсли
+float RadicalInverse_VdC(uint bits)
+{
+    bits = (bits << 16u) | (bits >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return float(bits) * 2.3283064365386963e-10f;
+}
+
+float2 Hammersley(uint i, uint N)
+{
+    return float2(float(i) / float(N), RadicalInverse_VdC(i));
+}
+
+// Семпл H по GGX в касательном пространстве вокруг N
+float3 ImportanceSampleGGX(float2 Xi, float3 N, float rough)
+{
+    float a = rough * rough;
+
+    float phi      = 2.0f * PI * Xi.x;
+    float cosTheta = sqrt((1.0f - Xi.y) / (1.0f + (a * a - 1.0f) * Xi.y));
+    float sinTheta = sqrt(saturate(1.0f - cosTheta * cosTheta));
+
+    float3 H = float3(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta);
+
+    float3 upRef = abs(N.z) < 0.999f ? float3(0, 0, 1) : float3(1, 0, 0);
+    float3 tangent   = normalize(cross(upRef, N));
+    float3 bitangent = cross(N, tangent);
+
+    return normalize(tangent * H.x + bitangent * H.y + N * H.z);
+}
+
+float NormalDistrGGX(float NdotH, float rough)
+{
+    float a  = rough * rough;
+    float a2 = a * a;
+    float d  = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+    return a2 / max(PI * d * d, 1e-7f);
+}
+
+float4 main(PSIn input) : SV_Target0
+{
+    float u = 2.0f * input.uv.x - 1.0f;
+    float v = 2.0f * input.uv.y - 1.0f;
+
+    float3 N = normalize(FaceUVToDir(faceIndex, u, v));
+    float3 R = N;
+    float3 V = R;
+
+    float3 prefilteredColor = 0.0f;
+    float  totalWeight      = 0.0f;
+
+    [loop]
+    for (uint i = 0u; i < SAMPLE_COUNT; ++i)
+    {
+        float2 Xi = Hammersley(i, SAMPLE_COUNT);
+        float3 H  = ImportanceSampleGGX(Xi, N, roughness);
+        float3 L  = normalize(2.0f * dot(V, H) * H - V);
+
+        float NdotL = saturate(dot(N, L));
+        if (NdotL > 0.0f)
+        {
+            // Снижаем алиасинг на ярких пикселях окружения: выбор мипа по pdf
+            float NdotH = saturate(dot(N, H));
+            float HdotV = saturate(dot(H, V));
+            float D     = NormalDistrGGX(NdotH, roughness);
+            float pdf   = max(D * NdotH / max(4.0f * HdotV, 1e-4f), 1e-4f);
+
+            float resolution = 512.0f;
+            float saTexel    = 4.0f * PI / (6.0f * resolution * resolution);
+            float saSample   = 1.0f / (float(SAMPLE_COUNT) * pdf + 1e-4f);
+
+            float mipLevel = (roughness == 0.0f) ? 0.0f : 0.5f * log2(saSample / saTexel);
+            mipLevel = clamp(mipLevel, 0.0f, sourceMipCount - 1.0f);
+
+            prefilteredColor += envMap.SampleLevel(linearSampler, L, mipLevel).rgb * NdotL;
+            totalWeight      += NdotL;
+        }
+    }
+
+    prefilteredColor /= max(totalWeight, 1e-4f);
+    return float4(prefilteredColor, 1.0f);
+}
