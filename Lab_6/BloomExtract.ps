@@ -1,0 +1,22 @@
+Texture2D    hdrTexture    : register(t0);
+SamplerState linearSampler : register(s0);
+
+cbuffer BloomParams : register(b0)
+{
+    float4 thresholdAndTexel; // x = threshold, y = intensity, zw = texel size
+    float4 blurDir;           // xy = direction (1,0) or (0,1)
+};
+
+struct PSIn
+{
+    float4 position : SV_Position;
+    float2 uv       : TEXCOORD;
+};
+
+float4 main(PSIn input) : SV_Target
+{
+    float3 color = hdrTexture.Sample(linearSampler, input.uv).rgb;
+    float  br    = max(color.r, max(color.g, color.b));
+    float3 bloom = (br > thresholdAndTexel.x) ? color : 0.0f;
+    return float4(bloom, 1.0f);
+}

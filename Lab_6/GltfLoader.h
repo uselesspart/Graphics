@@ -21,9 +21,11 @@ struct GltfMaterial
     DirectX::XMFLOAT4 baseColorFactor = { 1.0f, 1.0f, 1.0f, 1.0f };
     float metallicFactor  = 1.0f;
     float roughnessFactor = 1.0f;
+    DirectX::XMFLOAT3 emissiveFactor = { 0.0f, 0.0f, 0.0f };
 
     int baseColorTexture         = -1;
     int metallicRoughnessTexture = -1;
+    int emissiveTexture          = -1;
 };
 
 struct GltfPrimitive

@@ -47,6 +47,8 @@ private:
     HRESULT CreateDepthBuffer(UINT width, UINT height);
     HRESULT CreateHDRResources(UINT width, UINT height);
     HRESULT CreateLuminanceChain(UINT width, UINT height);
+    HRESULT CreateBloomResources(UINT width, UINT height);
+    void    ApplyBloom();
     HRESULT CreateEnvironmentCubemap();
     HRESULT CreateIrradianceMap();
     HRESULT CreatePrefilteredEnvMap();
@@ -139,13 +141,31 @@ private:
     {
         float exposure;
         int   displayMode;
-        float pad[2];
+        float bloomIntensity;
+        float bloomEnabled;
     };
 
     // HDR render target
     ComPtr<ID3D11Texture2D>          m_hdrTex;
     ComPtr<ID3D11RenderTargetView>   m_hdrRTV;
     ComPtr<ID3D11ShaderResourceView> m_hdrSRV;
+
+    // Bloom (half-res ping-pong)
+    ComPtr<ID3D11Texture2D>          m_bloomTexA;
+    ComPtr<ID3D11RenderTargetView>   m_bloomRTVA;
+    ComPtr<ID3D11ShaderResourceView> m_bloomSRVA;
+    ComPtr<ID3D11Texture2D>          m_bloomTexB;
+    ComPtr<ID3D11RenderTargetView>   m_bloomRTVB;
+    ComPtr<ID3D11ShaderResourceView> m_bloomSRVB;
+    ComPtr<ID3D11PixelShader>        m_bloomExtractPS;
+    ComPtr<ID3D11PixelShader>        m_bloomBlurPS;
+    ComPtr<ID3D11Buffer>             m_cbBloom;
+    UINT                             m_bloomWidth  = 0;
+    UINT                             m_bloomHeight = 0;
+    bool                             m_bloomEnabled    = true;
+    float                            m_bloomThreshold  = 1.0f;
+    float                            m_bloomIntensity  = 0.6f;
+    float                            m_bloomBlurScale  = 1.0f;
 
     // Цепочка уменьшения текстур для средней яркости
     struct LuminanceLevel

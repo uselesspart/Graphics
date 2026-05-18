@@ -1,0 +1,28 @@
+Texture2D    srcTexture    : register(t0);
+SamplerState linearSampler : register(s0);
+
+cbuffer BloomParams : register(b0)
+{
+    float4 thresholdAndTexel;
+    float4 blurDir;
+};
+
+struct PSIn
+{
+    float4 position : SV_Position;
+    float2 uv       : TEXCOORD;
+};
+
+float4 main(PSIn input) : SV_Target
+{
+    float2 texel = thresholdAndTexel.zw * blurDir.xy;
+
+    float3 c = 0.0f;
+    c += srcTexture.Sample(linearSampler, input.uv).rgb                     * 0.227027f;
+    c += srcTexture.Sample(linearSampler, input.uv + texel * 1.384615f).rgb * 0.316216f;
+    c += srcTexture.Sample(linearSampler, input.uv - texel * 1.384615f).rgb * 0.316216f;
+    c += srcTexture.Sample(linearSampler, input.uv + texel * 3.230769f).rgb * 0.070270f;
+    c += srcTexture.Sample(linearSampler, input.uv - texel * 3.230769f).rgb * 0.070270f;
+
+    return float4(c, 1.0f);
+}

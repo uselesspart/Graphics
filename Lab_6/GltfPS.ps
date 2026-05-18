@@ -16,8 +16,9 @@ cbuffer GltfMaterial : register(b3)
     float4 cameraPos;
     int    displayMode;
     int    iblEnable;
+    int    hasEmissiveTex;
     int    pad0;
-    int    pad1;
+    float4 emissiveFactor;
 };
 
 Texture2D    baseColorTex      : register(t0);
@@ -25,6 +26,7 @@ Texture2D    metalRoughTex     : register(t1);
 TextureCube  irradianceMap     : register(t2);
 TextureCube  prefilteredEnvMap : register(t3);
 Texture2D    brdfLUT           : register(t4);
+Texture2D    emissiveTex       : register(t5);
 SamplerState linearSampler     : register(s0);
 
 static const float PI = 3.14159265f;
@@ -147,7 +149,11 @@ float4 main(PSIn input) : SV_Target0
     float3 specularIBL = envSpec * (F_amb * envBRDF.x + envBRDF.y);
     float3 ambient     = (iblEnable != 0) ? (diffuseIBL + specularIBL) : 0.0f;
 
-    float3 color = Lo + ambient;
+    float3 emissive = emissiveFactor.rgb;
+    if (hasEmissiveTex != 0)
+        emissive *= emissiveTex.Sample(linearSampler, input.texCoord).rgb;
+
+    float3 color = Lo + ambient + emissive;
 
     if (displayMode == 1)      color = saturate(vizD).xxx;
     else if (displayMode == 2) color = vizG.xxx;

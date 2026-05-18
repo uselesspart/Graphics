@@ -54,8 +54,15 @@ struct CBGltfMaterialData
     XMFLOAT4 cameraPos;
     int      displayMode;
     int      iblEnable;
+    int      hasEmissiveTex;
     int      pad0;
-    int      pad1;
+    XMFLOAT4 emissiveFactor;
+};
+
+struct CBBloomParams
+{
+    XMFLOAT4 thresholdAndTexel; // x=threshold, y=intensity, zw=texel size
+    XMFLOAT4 blurDir;           // xy = direction (1,0) или (0,1)
 };
 
 struct GltfDxVertex
@@ -462,6 +469,13 @@ HRESULT Render::Initialize(HWND hWnd)
         return hr;
     }
 
+    hr = CreateBloomResources(w, h);
+    if (FAILED(hr))
+    {
+        OutputDebugString(L"[ERROR] Не удалось создать bloom-ресурсы\n");
+        return hr;
+    }
+
     // Rasterizer states нужны раньше environment cubemap'а (baking-проходы используют m_rsNoCull)
     hr = CreateRasterizerStates();
     if (FAILED(hr))
@@ -549,6 +563,15 @@ void Render::Shutdown()
     m_linearSampler.Reset();
     m_cbTonemap.Reset();
     m_cbGltfMaterial.Reset();
+    m_bloomTexA.Reset();
+    m_bloomRTVA.Reset();
+    m_bloomSRVA.Reset();
+    m_bloomTexB.Reset();
+    m_bloomRTVB.Reset();
+    m_bloomSRVB.Reset();
+    m_bloomExtractPS.Reset();
+    m_bloomBlurPS.Reset();
+    m_cbBloom.Reset();
     m_gltfVS.Reset();
     m_gltfPS.Reset();
     m_gltfLayout.Reset();
@@ -796,6 +819,123 @@ HRESULT Render::CreateLuminanceChain(UINT width, UINT height)
     stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 
     return m_d3dDevice->CreateTexture2D(&stagingDesc, nullptr, &m_lumStaging);
+}
+
+// ========== Bloom (separable Gaussian) ==========
+
+HRESULT Render::CreateBloomResources(UINT width, UINT height)
+{
+    m_bloomTexA.Reset(); m_bloomRTVA.Reset(); m_bloomSRVA.Reset();
+    m_bloomTexB.Reset(); m_bloomRTVB.Reset(); m_bloomSRVB.Reset();
+
+    m_bloomWidth  = (std::max)(1u, width  / 2);
+    m_bloomHeight = (std::max)(1u, height / 2);
+
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = m_bloomWidth;
+    desc.Height = m_bloomHeight;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    auto buildTarget = [&](ComPtr<ID3D11Texture2D>& tex,
+                           ComPtr<ID3D11RenderTargetView>& rtv,
+                           ComPtr<ID3D11ShaderResourceView>& srv) -> HRESULT {
+        HRESULT hr = m_d3dDevice->CreateTexture2D(&desc, nullptr, &tex);
+        if (FAILED(hr)) return hr;
+        hr = m_d3dDevice->CreateRenderTargetView(tex.Get(), nullptr, &rtv);
+        if (FAILED(hr)) return hr;
+        return m_d3dDevice->CreateShaderResourceView(tex.Get(), nullptr, &srv);
+    };
+
+    HRESULT hr = buildTarget(m_bloomTexA, m_bloomRTVA, m_bloomSRVA);
+    if (FAILED(hr)) return hr;
+    return buildTarget(m_bloomTexB, m_bloomRTVB, m_bloomSRVB);
+}
+
+void Render::ApplyBloom()
+{
+    if (!m_bloomEnabled || !m_bloomExtractPS || !m_bloomBlurPS ||
+        !m_bloomRTVA || !m_bloomRTVB || !m_hdrSRV)
+        return;
+
+    if (m_debugAnnotation) m_debugAnnotation->BeginEvent(L"Bloom");
+
+    D3D11_VIEWPORT prevVP = {};
+    UINT numVP = 1;
+    m_deviceCtx->RSGetViewports(&numVP, &prevVP);
+
+    D3D11_VIEWPORT vp = {};
+    vp.Width = static_cast<float>(m_bloomWidth);
+    vp.Height = static_cast<float>(m_bloomHeight);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    m_deviceCtx->RSSetViewports(1, &vp);
+
+    m_deviceCtx->RSSetState(m_rsNoCull.Get());
+    m_deviceCtx->VSSetShader(m_quadVS.Get(), nullptr, 0);
+    m_deviceCtx->IASetInputLayout(m_quadLayout.Get());
+    m_deviceCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    UINT stride = sizeof(QuadVertex), offset = 0;
+    m_deviceCtx->IASetVertexBuffers(0, 1, m_quadVB.GetAddressOf(), &stride, &offset);
+    m_deviceCtx->IASetIndexBuffer(m_quadIB.Get(), DXGI_FORMAT_R16_UINT, 0);
+    m_deviceCtx->PSSetSamplers(0, 1, m_linearSampler.GetAddressOf());
+    m_deviceCtx->PSSetConstantBuffers(0, 1, m_cbBloom.GetAddressOf());
+
+    const float clr[4] = { 0, 0, 0, 0 };
+    ID3D11ShaderResourceView* nullSRV = nullptr;
+
+    XMFLOAT4 texelAndParams(
+        m_bloomThreshold,
+        m_bloomIntensity,
+        (1.0f / static_cast<float>(m_bloomWidth))  * m_bloomBlurScale,
+        (1.0f / static_cast<float>(m_bloomHeight)) * m_bloomBlurScale);
+
+    auto writeBloomCB = [&](XMFLOAT4 dir) {
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        if (SUCCEEDED(m_deviceCtx->Map(m_cbBloom.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+        {
+            CBBloomParams* cb = static_cast<CBBloomParams*>(mapped.pData);
+            cb->thresholdAndTexel = texelAndParams;
+            cb->blurDir = dir;
+            m_deviceCtx->Unmap(m_cbBloom.Get(), 0);
+        }
+    };
+
+    // 1) Extract: HDR → A
+    writeBloomCB(XMFLOAT4(1, 0, 0, 0));
+    m_deviceCtx->OMSetRenderTargets(1, m_bloomRTVA.GetAddressOf(), nullptr);
+    m_deviceCtx->ClearRenderTargetView(m_bloomRTVA.Get(), clr);
+    m_deviceCtx->PSSetShader(m_bloomExtractPS.Get(), nullptr, 0);
+    m_deviceCtx->PSSetShaderResources(0, 1, m_hdrSRV.GetAddressOf());
+    m_deviceCtx->DrawIndexed(6, 0, 0);
+    m_deviceCtx->PSSetShaderResources(0, 1, &nullSRV);
+
+    // 2) H-blur: A → B
+    writeBloomCB(XMFLOAT4(1, 0, 0, 0));
+    m_deviceCtx->OMSetRenderTargets(1, m_bloomRTVB.GetAddressOf(), nullptr);
+    m_deviceCtx->ClearRenderTargetView(m_bloomRTVB.Get(), clr);
+    m_deviceCtx->PSSetShader(m_bloomBlurPS.Get(), nullptr, 0);
+    m_deviceCtx->PSSetShaderResources(0, 1, m_bloomSRVA.GetAddressOf());
+    m_deviceCtx->DrawIndexed(6, 0, 0);
+    m_deviceCtx->PSSetShaderResources(0, 1, &nullSRV);
+
+    // 3) V-blur: B → A
+    writeBloomCB(XMFLOAT4(0, 1, 0, 0));
+    m_deviceCtx->OMSetRenderTargets(1, m_bloomRTVA.GetAddressOf(), nullptr);
+    m_deviceCtx->ClearRenderTargetView(m_bloomRTVA.Get(), clr);
+    m_deviceCtx->PSSetShader(m_bloomBlurPS.Get(), nullptr, 0);
+    m_deviceCtx->PSSetShaderResources(0, 1, m_bloomSRVB.GetAddressOf());
+    m_deviceCtx->DrawIndexed(6, 0, 0);
+    m_deviceCtx->PSSetShaderResources(0, 1, &nullSRV);
+
+    m_deviceCtx->RSSetViewports(1, &prevVP);
+    m_deviceCtx->RSSetState(m_rsDefault.Get());
+
+    if (m_debugAnnotation) m_debugAnnotation->EndEvent();
 }
 
 // ========== Environment cubemap (HDR) ==========
@@ -1433,6 +1573,19 @@ HRESULT Render::InitPostProcessShaders()
     hr = m_d3dDevice->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &m_brdfIntegrationPS);
     if (FAILED(hr)) return hr;
 
+    // Bloom extract / blur
+    hr = D3DCompileFromFile(L"BloomExtract.ps", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        "main", "ps_5_0", shaderFlags, 0, &psCode, &compileErrors);
+    if (FAILED(hr)) { if (compileErrors) OutputDebugStringA(static_cast<const char*>(compileErrors->GetBufferPointer())); return hr; }
+    hr = m_d3dDevice->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &m_bloomExtractPS);
+    if (FAILED(hr)) return hr;
+
+    hr = D3DCompileFromFile(L"BloomBlur.ps", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        "main", "ps_5_0", shaderFlags, 0, &psCode, &compileErrors);
+    if (FAILED(hr)) { if (compileErrors) OutputDebugStringA(static_cast<const char*>(compileErrors->GetBufferPointer())); return hr; }
+    hr = m_d3dDevice->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &m_bloomBlurPS);
+    if (FAILED(hr)) return hr;
+
     D3D11_SAMPLER_DESC sampDesc = {};
     sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -1460,13 +1613,19 @@ HRESULT Render::InitPostProcessShaders()
         CBTonemap* cb = static_cast<CBTonemap*>(init.pData);
         cb->exposure = m_currentExposure;
         cb->displayMode = m_displayMode;
-        cb->pad[0] = cb->pad[1] = 0.0f;
+        cb->bloomIntensity = m_bloomIntensity;
+        cb->bloomEnabled = m_bloomEnabled ? 1.0f : 0.0f;
         m_deviceCtx->Unmap(m_cbTonemap.Get(), 0);
     }
 
     // CB для prefilter-прохода (face index + roughness + mip count)
     cbDesc.ByteWidth = sizeof(CBPrefilterParams);
     hr = m_d3dDevice->CreateBuffer(&cbDesc, nullptr, &m_cbPrefilter);
+    if (FAILED(hr)) return hr;
+
+    // CB для bloom-проходов
+    cbDesc.ByteWidth = sizeof(CBBloomParams);
+    hr = m_d3dDevice->CreateBuffer(&cbDesc, nullptr, &m_cbBloom);
     if (FAILED(hr)) return hr;
 
     return S_OK;
@@ -1674,6 +1833,9 @@ void Render::RenderFrame()
     // Вычисление средней яркости и экспозиции
     ComputeAverageLuminance();
 
+    // Bloom (separable Gaussian) — пишет в m_bloomSRVA, который читается в ApplyToneMapping
+    ApplyBloom();
+
     // Tone mapping в back buffer
     m_deviceCtx->OMSetRenderTargets(1, m_backBufferRTV.GetAddressOf(), nullptr);
     m_deviceCtx->ClearRenderTargetView(m_backBufferRTV.Get(), bgColor);
@@ -1721,6 +1883,16 @@ void Render::RenderFrame()
         if (ImGui::CollapsingHeader("Image-Based Lighting", ImGuiTreeNodeFlags_DefaultOpen))
         {
             ImGui::Checkbox("Enable IBL", &m_iblEnabled);
+        }
+
+        if (ImGui::CollapsingHeader("Bloom", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::Checkbox("Enable bloom", &m_bloomEnabled);
+            ImGui::BeginDisabled(!m_bloomEnabled);
+            ImGui::SliderFloat("Threshold", &m_bloomThreshold, 0.0f, 5.0f);
+            ImGui::SliderFloat("Intensity", &m_bloomIntensity, 0.0f, 3.0f);
+            ImGui::SliderFloat("Blur scale", &m_bloomBlurScale, 0.5f, 3.0f);
+            ImGui::EndDisabled();
         }
 
         // Точечные источники
@@ -1898,13 +2070,16 @@ HRESULT Render::BuildGltfGpuResources()
         }
     }
 
-    // baseColor-текстуры должны быть в sRGB, все остальные — в линейном формате
+    // baseColor и emissive — в sRGB, остальные карты — линейные
     std::vector<bool> texIsSRGB(m_gltfScene.textures.size(), false);
     for (const GltfMaterial& mat : m_gltfScene.materials)
     {
         if (mat.baseColorTexture >= 0 &&
             mat.baseColorTexture < static_cast<int>(texIsSRGB.size()))
             texIsSRGB[mat.baseColorTexture] = true;
+        if (mat.emissiveTexture >= 0 &&
+            mat.emissiveTexture < static_cast<int>(texIsSRGB.size()))
+            texIsSRGB[mat.emissiveTexture] = true;
     }
 
     m_gltfTextures.resize(m_gltfScene.textures.size());
@@ -1951,8 +2126,8 @@ void Render::DrawGltfModel()
     for (int rootIdx : m_gltfScene.rootNodes)
         DrawGltfNode(rootIdx, rootTransform);
 
-    ID3D11ShaderResourceView* nullSRVs[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
-    m_deviceCtx->PSSetShaderResources(0, 5, nullSRVs);
+    ID3D11ShaderResourceView* nullSRVs[6] = { nullptr };
+    m_deviceCtx->PSSetShaderResources(0, 6, nullSRVs);
 
     if (m_debugAnnotation) m_debugAnnotation->EndEvent();
 }
@@ -1992,9 +2167,12 @@ void Render::DrawGltfNode(int nodeIndex, const XMMATRIX& rootTransform)
             mat.cameraPos        = XMFLOAT4(m_camPosition.x, m_camPosition.y, m_camPosition.z, 1.0f);
             mat.displayMode      = m_displayMode;
             mat.iblEnable        = m_iblEnabled ? 1 : 0;
+            mat.hasEmissiveTex   = 0;
+            mat.emissiveFactor   = XMFLOAT4(0, 0, 0, 0);
 
             ID3D11ShaderResourceView* baseColorSRV = nullptr;
             ID3D11ShaderResourceView* mrSRV        = nullptr;
+            ID3D11ShaderResourceView* emissiveSRV  = nullptr;
 
             if (prim.materialIndex >= 0 &&
                 prim.materialIndex < static_cast<int>(m_gltfScene.materials.size()))
@@ -2003,6 +2181,8 @@ void Render::DrawGltfNode(int nodeIndex, const XMMATRIX& rootTransform)
                 mat.baseColorFactor = src.baseColorFactor;
                 mat.metallicFactor  = src.metallicFactor;
                 mat.roughnessFactor = src.roughnessFactor;
+                mat.emissiveFactor  = XMFLOAT4(
+                    src.emissiveFactor.x, src.emissiveFactor.y, src.emissiveFactor.z, 0.0f);
 
                 if (src.baseColorTexture >= 0 &&
                     src.baseColorTexture < static_cast<int>(m_gltfTextures.size()) &&
@@ -2017,6 +2197,13 @@ void Render::DrawGltfNode(int nodeIndex, const XMMATRIX& rootTransform)
                 {
                     mrSRV = m_gltfTextures[src.metallicRoughnessTexture].Get();
                     mat.hasMRTex = 1;
+                }
+                if (src.emissiveTexture >= 0 &&
+                    src.emissiveTexture < static_cast<int>(m_gltfTextures.size()) &&
+                    m_gltfTextures[src.emissiveTexture])
+                {
+                    emissiveSRV = m_gltfTextures[src.emissiveTexture].Get();
+                    mat.hasEmissiveTex = 1;
                 }
             }
 
@@ -2033,6 +2220,7 @@ void Render::DrawGltfNode(int nodeIndex, const XMMATRIX& rootTransform)
 
             m_deviceCtx->PSSetShaderResources(0, 1, &baseColorSRV);
             m_deviceCtx->PSSetShaderResources(1, 1, &mrSRV);
+            m_deviceCtx->PSSetShaderResources(5, 1, &emissiveSRV);
 
             m_deviceCtx->DrawIndexed(prim.indexCount, 0, 0);
         }
@@ -2189,7 +2377,8 @@ void Render::ComputeAverageLuminance()
             CBTonemap* cb = static_cast<CBTonemap*>(cbMap.pData);
             cb->exposure = m_currentExposure;
             cb->displayMode = m_displayMode;
-            cb->pad[0] = cb->pad[1] = 0.0f;
+            cb->bloomIntensity = m_bloomIntensity;
+            cb->bloomEnabled = m_bloomEnabled ? 1.0f : 0.0f;
             m_deviceCtx->Unmap(m_cbTonemap.Get(), 0);
         }
     }
@@ -2214,7 +2403,12 @@ void Render::ApplyToneMapping()
 
     m_deviceCtx->VSSetShader(m_quadVS.Get(), nullptr, 0);
     m_deviceCtx->PSSetShader(m_tonemapPS.Get(), nullptr, 0);
-    m_deviceCtx->PSSetShaderResources(0, 1, m_hdrSRV.GetAddressOf());
+
+    ID3D11ShaderResourceView* srvs[2] = {
+        m_hdrSRV.Get(),
+        m_bloomSRVA ? m_bloomSRVA.Get() : nullptr
+    };
+    m_deviceCtx->PSSetShaderResources(0, 2, srvs);
     m_deviceCtx->PSSetSamplers(0, 1, m_linearSampler.GetAddressOf());
     m_deviceCtx->PSSetConstantBuffers(0, 1, m_cbTonemap.GetAddressOf());
 
@@ -2228,8 +2422,8 @@ void Render::ApplyToneMapping()
     m_deviceCtx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_deviceCtx->DrawIndexed(6, 0, 0);
 
-    ID3D11ShaderResourceView* nullSRV = nullptr;
-    m_deviceCtx->PSSetShaderResources(0, 1, &nullSRV);
+    ID3D11ShaderResourceView* nullSRVs[2] = { nullptr, nullptr };
+    m_deviceCtx->PSSetShaderResources(0, 2, nullSRVs);
 
     m_deviceCtx->RSSetState(m_rsDefault.Get());
 
@@ -2334,6 +2528,8 @@ void Render::OnWindowResize(HWND hWnd)
     m_hdrSRV.Reset();
     m_lumChain.clear();
     m_lumStaging.Reset();
+    m_bloomTexA.Reset(); m_bloomRTVA.Reset(); m_bloomSRVA.Reset();
+    m_bloomTexB.Reset(); m_bloomRTVB.Reset(); m_bloomSRVB.Reset();
 
     RECT rc;
     GetClientRect(hWnd, &rc);
@@ -2353,4 +2549,5 @@ void Render::OnWindowResize(HWND hWnd)
     CreateDepthBuffer(newW, newH);
     CreateHDRResources(newW, newH);
     CreateLuminanceChain(newW, newH);
+    CreateBloomResources(newW, newH);
 }

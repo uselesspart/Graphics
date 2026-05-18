@@ -148,6 +148,15 @@ static void LoadMaterials(const tinygltf::Model& model, LoadedGltfScene& scene)
         dst.baseColorTexture         = pbr.baseColorTexture.index;
         dst.metallicRoughnessTexture = pbr.metallicRoughnessTexture.index;
 
+        if (src.emissiveFactor.size() == 3)
+        {
+            dst.emissiveFactor = XMFLOAT3(
+                static_cast<float>(src.emissiveFactor[0]),
+                static_cast<float>(src.emissiveFactor[1]),
+                static_cast<float>(src.emissiveFactor[2]));
+        }
+        dst.emissiveTexture = src.emissiveTexture.index;
+
         scene.materials.push_back(dst);
     }
 }
