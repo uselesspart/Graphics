@@ -1,0 +1,49 @@
+Texture2D<float4> hdrTexture   : register(t0);
+Texture2D<float4> bloomTexture : register(t1);
+SamplerState      linearSampler : register(s0);
+
+cbuffer ToneMappingParams : register(b0)
+{
+    float exposure;
+    int   displayMode;
+    float bloomIntensity;
+    float bloomEnabled;
+}
+
+static const float ShoulderStr = 0.10f;
+static const float LinearStr   = 0.50f;
+static const float LinearAng   = 0.10f;
+static const float ToeStr      = 0.20f;
+static const float ToeNum      = 0.02f;
+static const float ToeDen      = 0.30f;
+static const float WhitePt     = 11.2f;
+
+float3 HableCurve(float3 v)
+{
+    return ((v * (ShoulderStr * v + LinearAng * LinearStr) + ToeStr * ToeNum)
+          / (v * (ShoulderStr * v + LinearStr) + ToeStr * ToeDen)) - ToeNum / ToeDen;
+}
+
+float4 main(float4 position : SV_Position, float2 uv : TEXCOORD) : SV_Target
+{
+    float3 hdr = hdrTexture.Sample(linearSampler, uv).rgb;
+
+    if (bloomEnabled > 0.5f)
+    {
+        float3 bloom = bloomTexture.Sample(linearSampler, uv).rgb;
+        hdr += bloom * bloomIntensity;
+    }
+
+    if (displayMode != 0)
+    {
+        return float4(clamp(hdr, 0.0f, 1.0f), 1.0f);
+    }
+
+    float3 scaled = hdr * exposure;
+    float3 mapped = HableCurve(scaled);
+    float3 wScale = 1.0f / HableCurve(WhitePt);
+    mapped *= wScale;
+    mapped = pow(abs(mapped), 1.0f / 2.2f);
+
+    return float4(mapped, 1.0f);
+}

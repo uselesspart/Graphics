@@ -1,0 +1,16 @@
+// Пиксельный шейдер environment-сферы: выборка из cubemap по направлению
+TextureCube envMap : register(t0);
+SamplerState linearSampler : register(s0);
+
+struct PSIn
+{
+    float4 position : SV_Position;
+    float3 texDir   : TEXCOORD0;
+};
+
+float4 main(PSIn input) : SV_Target0
+{
+    float3 dir = normalize(input.texDir);
+    float3 c = envMap.Sample(linearSampler, dir).rgb;
+    return float4(c, 1.0f);
+}
